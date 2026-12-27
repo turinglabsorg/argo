@@ -186,6 +186,8 @@ def _docker_arguments(docker_bin, tool, image, container, network_name, timeout_
         arguments += [
             "-e",
             "JAVA_TOOL_OPTIONS=-Xmx1024m",
+            "--workdir",
+            "/zap/wrk",
             "-v",
             f"{output_directory}:/zap/wrk",
             "--entrypoint",
