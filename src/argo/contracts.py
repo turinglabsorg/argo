@@ -55,10 +55,21 @@ class Limits(Contract):
 
 
 class CredentialRef(Contract):
-    name: str
-    hush_ref: str
+    name: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,31}$")
+    hush_ref: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
     origin: str
-    role: str
+    role: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,31}$")
+    header: Literal["Authorization", "X-Api-Key"] = "Authorization"
+
+
+class MatrixCheck(Contract):
+    id: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,31}$")
+    origin: str
+    role: str = Field(pattern=r"^(anonymous|[a-z0-9][a-z0-9-]{0,31})$")
+    method: Literal["GET", "HEAD", "OPTIONS"] = "GET"
+    path: str = Field(min_length=1, max_length=1024)
+    expect: Literal["allowed", "denied"]
+    forbidden_fields: list[str] = Field(default_factory=list, max_length=20)
 
 
 class Engagement(Contract):
@@ -71,6 +82,7 @@ class Engagement(Contract):
     intelligence: Intelligence = Field(default_factory=Intelligence)
     limits: Limits = Field(default_factory=Limits)
     credential_refs: list[CredentialRef] = []
+    authorization_matrix: list[MatrixCheck] = Field(default_factory=list, max_length=200)
 
 
 class ApplicabilityReview(Contract):

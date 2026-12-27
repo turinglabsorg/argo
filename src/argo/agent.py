@@ -83,6 +83,7 @@ from argo.scanners import read_sources
 from argo.scope import check_authorization
 from argo.test_database import database_mode
 from argo.webagent import MAX_DEPTH, MAX_PAGES, WebSession
+from argo.webmatrix import run_matrix
 from argo.webscanners import TOOLS as SCAN_TOOLS
 from argo.webscanners import scan_web
 from argo.workspace import Workspace, project_directory, validate_files, validate_path
@@ -207,6 +208,12 @@ When active web validation is enabled, web.nuclei runs the curated Nuclei templa
 ZAP baseline passive scan against a URL. Both leave only through the engagement broker and consume its
 request budget. Scanner output is recorded as suspected findings; a missing, failed or broker-refused
 scanner is a coverage gap, never clean coverage.
+When the engagement declares an authorization matrix, web.matrix executes exactly its operator-declared
+rows through the broker: each role uses its Hush-bound credential, injected by a separate process that
+never returns the secret. A row expects allowed or denied access; a denied row receiving an allowed
+status is reported only when an allowed control on the same method and path passed. Rows without a
+control or with unexpected statuses are coverage gaps. Run web.matrix before finish; matrix findings
+remain suspected until independently reproduced.
 """
 
 
@@ -241,6 +248,8 @@ def web_tool_schemas(engagement):
                 "required": ["url"],
                 "additionalProperties": False,
             }
+        if engagement.authorization_matrix:
+            schemas["web.matrix"] = {"type": "object", "properties": {}, "additionalProperties": False}
     return schemas
 
 
@@ -386,6 +395,8 @@ def run_agent(
         "excluded_routes": engagement.scope.excluded_path_prefixes,
         "max_total_target_requests": engagement.limits.max_total_target_requests,
         "scanners": list(SCAN_TOOLS) if engagement.actions.web_validate else [],
+        "matrix_checks": len(engagement.authorization_matrix),
+        "credential_roles": sorted({item.role for item in engagement.credential_refs}),
     } if web_enabled else "disabled"
     policy["audit"] = "findings_and_report_only" if audit_only else "repair_enabled"
     policy["finding_reviews"] = {"model": reviewer_model(), "required_phases": ["finding", "fix"]}
@@ -417,6 +428,7 @@ def run_agent(
     provider_usage_events, usage_records = [], []
     findings = []
     executed_scans = set()
+    executed_matrix = False
     project_inventory, cve_catalog = None, None
 
     def check():
@@ -500,7 +512,11 @@ def run_agent(
                     if not engagement.actions.web_validate
                     else " active scanners (Nuclei, ZAP) exit through the same broker,"
                 )
-                + " authenticated role matrices are not enabled in this release."
+                + (
+                    " the operator-declared authorization matrix runs only through web.matrix."
+                    if engagement.authorization_matrix
+                    else " no authorization matrix is declared."
+                )
             )
         web_session = WebSession(engagement, store, check) if web_enabled else None
         mcp = MCPClient(profile or default_profile(), check) if use_mcp else None
@@ -621,6 +637,8 @@ def run_agent(
                         "methods": engagement.scope.http_methods,
                         "requests_used": web_session.requests_used,
                         "request_budget": engagement.limits.max_total_target_requests,
+                        "matrix_rows": len(engagement.authorization_matrix),
+                        "matrix_executed": executed_matrix,
                     } if web_enabled else None,
                     "cve_candidates": len(cve_catalog["candidates"]) if cve_catalog else 0,
                     "finding_verification": queue(findings),
@@ -925,6 +943,11 @@ def run_agent(
                         executed_scans.add(name)
                         if result["gaps"]:
                             gaps.extend(result["gaps"])
+                    elif name == "web.matrix" and web_session is not None:
+                        result = run_matrix(web_session)
+                        executed_matrix = True
+                        if result["gaps"]:
+                            gaps.extend(result["gaps"])
                     elif name.startswith("mcp.") and mcp:
                         result = mcp.call(name.removeprefix("mcp."), arguments)
                     else:
@@ -1005,6 +1028,11 @@ def run_agent(
                 missing = [tool for tool in SCAN_TOOLS if f"web.{tool}" not in executed_scans]
                 if missing:
                     gaps.append("Active web scans not executed in this run: " + ", ".join(missing) + ". Their coverage is absent, not clean.")
+                if engagement.authorization_matrix and not executed_matrix:
+                    gaps.append(
+                        f"The declared authorization matrix ({len(engagement.authorization_matrix)} rows) was not executed in this run. "
+                        "Its coverage is absent, not clean."
+                    )
             sanitized = clean(final_files)
             if sanitized != final_files:
                 if final_files == seed:
@@ -1046,6 +1074,8 @@ def run_agent(
                     "requests_used": web_session.requests_used if web_session else 0,
                     "request_budget": engagement.limits.max_total_target_requests if web_enabled else 0,
                     "scans": sorted(executed_scans),
+                    "matrix_rows": len(engagement.authorization_matrix) if web_enabled else 0,
+                    "matrix_executed": executed_matrix if web_enabled else False,
                 },
                 "independent_validation": validation_result,
                 "finding_verification": queue(findings, limit=0),
