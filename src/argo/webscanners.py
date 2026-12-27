@@ -193,6 +193,7 @@ def _docker_arguments(docker_bin, tool, image, container, network_name, timeout_
             image,
             str(timeout_seconds),
             "zap-baseline.py",
+            "--autooff",
             "-t",
             target,
             "-J",
@@ -393,7 +394,7 @@ def scan_web(tool, session, url, docker="docker", templates=None, template_manif
                 status = "failed"
             elif tool == "nuclei":
                 if exit_code != 0:
-                    gaps.append(f"{tool}: isolated scanner failed (exit {exit_code} {_reason(stderr)})")
+                    gaps.append(f"{tool}: isolated scanner failed (exit {exit_code} {_reason(stderr or stdout)})")
                     status = "failed"
                 else:
                     parse_errors = 0
@@ -414,7 +415,7 @@ def scan_web(tool, session, url, docker="docker", templates=None, template_manif
                     status = "failed" if parse_errors and not records else "completed"
             else:
                 if exit_code not in (0, 1, 2):
-                    gaps.append(f"{tool}: isolated scanner failed (exit {exit_code} {_reason(stderr)})")
+                    gaps.append(f"{tool}: isolated scanner failed (exit {exit_code} {_reason(stderr or stdout)})")
                     status = "failed"
                 else:
                     report_path = Path(output_directory) / "report.json"
