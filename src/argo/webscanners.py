@@ -110,7 +110,9 @@ def _exec(arguments, timeout):
 
 
 def _reason(output):
-    line = next((line.strip() for line in output.splitlines() if line.strip()), "")
+    if isinstance(output, bytes):
+        output = output.decode(errors="replace")
+    line = next((line.strip() for line in str(output).splitlines() if line.strip()), "")
     return redact(line)[:200]
 
 
@@ -185,7 +187,7 @@ def _docker_arguments(docker_bin, tool, image, container, network_name, timeout_
             "-e",
             "JAVA_TOOL_OPTIONS=-Xmx1024m",
             "-v",
-            f"{output_directory}:/out",
+            f"{output_directory}:/zap/wrk",
             "--entrypoint",
             "timeout",
             image,
@@ -194,7 +196,7 @@ def _docker_arguments(docker_bin, tool, image, container, network_name, timeout_
             "-t",
             target,
             "-J",
-            "/out/report.json",
+            "/zap/wrk/report.json",
             "-I",
             "-s",
             "-m",
@@ -378,6 +380,8 @@ def scan_web(tool, session, url, docker="docker", templates=None, template_manif
             )
             try:
                 exit_code, stdout, stderr = command(arguments, timeout_seconds + 10, check)
+                stdout = stdout.decode(errors="replace") if isinstance(stdout, bytes) else stdout
+                stderr = stderr.decode(errors="replace") if isinstance(stderr, bytes) else stderr
             except AdapterTimeoutError:
                 gaps.append(f"{tool}: scan exceeded the {timeout_seconds}s tool deadline")
                 exit_code, stdout, stderr = None, "", ""
