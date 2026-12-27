@@ -127,8 +127,6 @@ def _docker_arguments(docker_bin, tool, image, container, network_name, timeout_
         container,
         "--network",
         network_name,
-        "--user",
-        f"{os.getuid() or 65534}:{os.getgid() or 65534}",
         "--read-only",
         "--cap-drop",
         "ALL",
@@ -142,11 +140,13 @@ def _docker_arguments(docker_bin, tool, image, container, network_name, timeout_
         "2",
         "--tmpfs",
         "/tmp:rw,nosuid,nodev,size=512m",
-        "-e",
-        "HOME=/tmp",
     ]
     if tool == "nuclei":
         arguments += [
+            "--user",
+            f"{os.getuid() or 65534}:{os.getgid() or 65534}",
+            "-e",
+            "HOME=/tmp",
             "-v",
             f"{templates}:/templates:ro",
             "--entrypoint",
@@ -184,6 +184,10 @@ def _docker_arguments(docker_bin, tool, image, container, network_name, timeout_
             f" -config network.connection.httpProxy.port={proxy.port}"
         )
         arguments += [
+            "--tmpfs",
+            "/home/zap:rw,nosuid,nodev,uid=1000,gid=1000,size=128m",
+            "-e",
+            "HOME=/tmp",
             "-e",
             "JAVA_TOOL_OPTIONS=-Xmx1024m",
             "--workdir",
@@ -360,6 +364,8 @@ def scan_web(tool, session, url, docker="docker", templates=None, template_manif
         timeout_seconds = max(1, min(timeout_seconds, int(remaining)))
         network_name = "argo-scan-" + uuid.uuid4().hex[:12]
         output_directory = tempfile.mkdtemp(prefix="argo-webscan-")
+        if tool == "zap":
+            os.chmod(output_directory, 0o777)
         container = "argo-" + uuid.uuid4().hex
         network_created = False
         try:
@@ -423,7 +429,14 @@ def scan_web(tool, session, url, docker="docker", templates=None, template_manif
                     status = "failed" if parse_errors and not records else "completed"
             else:
                 if exit_code not in (0, 1, 2):
-                    gaps.append(f"{tool}: isolated scanner failed (exit {exit_code} {_reason(stderr or stdout)})")
+                    detail = _reason(stderr or stdout)
+                    try:
+                        log_tail = _reason((Path(output_directory) / "zap.out").read_bytes()[-2000:])
+                        if log_tail:
+                            detail = (detail + " " + log_tail).strip()
+                    except OSError:
+                        pass
+                    gaps.append(f"{tool}: isolated scanner failed (exit {exit_code} {detail})")
                     status = "failed"
                 else:
                     report_path = Path(output_directory) / "report.json"
