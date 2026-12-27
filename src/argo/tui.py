@@ -904,6 +904,9 @@ class ArgoApp(App):
                 "config": resolve(self.project, self.settings_path),
                 "intelligence_mode": load_mode(self.intelligence_path),
                 "test_database": self.test_database,
+                "engagement": self.engagement if self.engagement is not None and (
+                    self.engagement.actions.web_observe or self.engagement.actions.web_validate
+                ) else None,
                 "skip_local_reviews": self.skip_local_reviews,
                 "audit_only": self.audit_only,
                 "cancelled": self.cancel_event.is_set,

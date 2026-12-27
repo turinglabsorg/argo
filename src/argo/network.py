@@ -12,6 +12,11 @@ from argo.scope import ScopeError, check_authorization, check_path, origin
 
 MANAGEMENT_PORTS = {22, 2375, 2376, 11434}
 PROBE_ORIGIN = "https://argo-cors-probe.invalid"
+MAX_REDIRECTS = 3
+MAX_RETRIES = 2
+REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+TRANSIENT_STATUSES = {502, 503, 504}
+PERMITTED_METHODS = {"GET", "HEAD", "OPTIONS"}
 EVIDENCE_HEADERS = {
     "content-type",
     "content-length",
@@ -54,15 +59,26 @@ class HTTPBroker:
         self.deadline = time.monotonic() + engagement.limits.max_tool_seconds
 
     def get(self, url: str, redirects: int = 3, cors_probe=False) -> dict:
+        return self.request(url, "GET", redirects, cors_probe)
+
+    def request(
+        self, url: str, method: str = "GET", redirects: int = 3, cors_probe=False, retries: int = 1
+    ) -> dict:
         self.check()
         check_authorization(self.engagement)
         if not (self.engagement.actions.web_observe or self.engagement.actions.web_validate):
             raise ScopeError("Web actions are not enabled")
+        if type(redirects) is not int or not 0 <= redirects <= MAX_REDIRECTS:
+            raise ScopeError("Invalid redirect budget")
+        if type(retries) is not int or not 0 <= retries <= MAX_RETRIES:
+            raise ScopeError("Invalid retry budget")
+        if method not in PERMITTED_METHODS or method not in self.engagement.scope.http_methods:
+            raise ScopeError("HTTP method is not permitted by the engagement")
         parsed = urlsplit(url)
         endpoint = origin(f"{parsed.scheme}://{parsed.netloc}")
         if endpoint not in self.engagement.scope.web_origins:
             raise ScopeError("HTTP origin is outside the authorized scope")
-        if parsed.username is not None or parsed.fragment or "GET" not in self.engagement.scope.http_methods:
+        if parsed.username is not None or parsed.password is not None or parsed.fragment:
             raise ScopeError("Request credentials, fragments, or method are not permitted")
         check_path(parsed.path or "/", self.engagement.scope.excluded_path_prefixes)
         host, port = parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80)
@@ -118,9 +134,10 @@ class HTTPBroker:
         watchdog = threading.Timer(min(5, remaining), interrupt_socket)
         watchdog.daemon = True
         watchdog.start()
+        failure = None
         try:
             connection.request(
-                "GET",
+                method,
                 path,
                 headers={
                     "User-Agent": "Argo-Security/0.1",
@@ -137,20 +154,30 @@ class HTTPBroker:
                 if k.lower() not in {"set-cookie", "authorization", "proxy-authorization"}
             }
             status = response.status
+        except (OSError, http.client.HTTPException) as exc:
+            failure = type(exc).__name__
         finally:
             watchdog.cancel()
             connection.close()
         self.check()
         if expired.is_set():
             raise ScopeError("HTTP request deadline exceeded")
-        if status in {301, 302, 303, 307, 308} and "location" in headers:
+        if failure is not None:
+            if retries > 0:
+                return self.request(url, method, redirects, cors_probe, retries - 1)
+            raise ScopeError("HTTP transport failed: " + failure)
+        if status in REDIRECT_STATUSES and "location" in headers:
             if redirects <= 0:
                 raise ScopeError("Redirect budget exhausted")
-            return self.get(urljoin(url, headers["location"]), redirects - 1, cors_probe)
+            target = "GET" if status == 303 and method != "HEAD" else method
+            return self.request(urljoin(url, headers["location"]), target, redirects - 1, cors_probe, retries)
+        if status in TRANSIENT_STATUSES and retries > 0:
+            return self.request(url, method, redirects, cors_probe, retries - 1)
         if len(body) > 65536:
             raise ScopeError("HTTP response exceeds evidence limit")
         return {
             "url": url,
+            "method": method,
             "status": status,
             "headers": {k: v for k, v in headers.items() if k in EVIDENCE_HEADERS},
             "body": body,
