@@ -116,7 +116,7 @@ def _reason(output):
     return redact(line)[:200]
 
 
-def _docker_arguments(docker_bin, tool, image, container, network_name, timeout_seconds, target, proxy, templates, output_directory):
+def _docker_arguments(docker_bin, tool, image, container, network_name, timeout_seconds, target, proxy, templates, output_directory, zap_home):
     arguments = [
         docker_bin,
         "run",
@@ -135,7 +135,7 @@ def _docker_arguments(docker_bin, tool, image, container, network_name, timeout_
         "--pids-limit",
         "256" if tool == "zap" else "64",
         "--memory",
-        "2g",
+        "3g" if tool == "zap" else "2g",
         "--cpus",
         "2",
         "--tmpfs",
@@ -184,8 +184,8 @@ def _docker_arguments(docker_bin, tool, image, container, network_name, timeout_
             f" -config network.connection.httpProxy.port={proxy.port}"
         )
         arguments += [
-            "--tmpfs",
-            "/home/zap:rw,nosuid,nodev,uid=1000,gid=1000,size=128m",
+            "-v",
+            f"{zap_home}:/home/zap",
             "-e",
             "HOME=/tmp",
             "-e",
@@ -364,8 +364,11 @@ def scan_web(tool, session, url, docker="docker", templates=None, template_manif
         timeout_seconds = max(1, min(timeout_seconds, int(remaining)))
         network_name = "argo-scan-" + uuid.uuid4().hex[:12]
         output_directory = tempfile.mkdtemp(prefix="argo-webscan-")
+        zap_home = None
         if tool == "zap":
             os.chmod(output_directory, 0o777)
+            zap_home = tempfile.mkdtemp(prefix="argo-zaphome-")
+            os.chmod(zap_home, 0o777)
         container = "argo-" + uuid.uuid4().hex
         network_created = False
         try:
@@ -385,7 +388,8 @@ def scan_web(tool, session, url, docker="docker", templates=None, template_manif
                 return _finish(store, tool, target, image, "unavailable", template_info, gaps, findings, records, broker, before, denied)
             proxy = BrokerProxy(broker, host=gateway, port=0).start()
             arguments = _docker_arguments(
-                docker, tool, image, container, network_name, timeout_seconds, target, proxy, templates_dir, output_directory
+                docker, tool, image, container, network_name, timeout_seconds, target, proxy, templates_dir,
+                output_directory, zap_home,
             )
             try:
                 exit_code, stdout, stderr = command(arguments, timeout_seconds + 10, check)
@@ -481,6 +485,8 @@ def scan_web(tool, session, url, docker="docker", templates=None, template_manif
                         break
                     time.sleep(1)
             shutil.rmtree(output_directory, ignore_errors=True)
+            if zap_home:
+                shutil.rmtree(zap_home, ignore_errors=True)
     except subprocess.TimeoutExpired:
         gaps.append(f"{tool}: scanner cleanup exceeded its deadline")
         status = "failed"
