@@ -45,6 +45,35 @@ def proposed_finding(value, evidence_id, rule="agent.observation"):
     ).model_dump()
 
 
+def web_findings(result, evidence_id, tool):
+    if not isinstance(result, dict) or result.get("status") != "completed":
+        return []
+    findings = []
+    for value in (result.get("findings") or [])[:100]:
+        try:
+            title = str(value["title"]).strip()[:200]
+            asset = str(value["path"]).strip()[:240]
+            if not title or not asset:
+                continue
+            rule = str(value.get("rule") or tool)[:200]
+            severity = value.get("severity", "info")
+            if severity not in {"info", "low", "medium", "high", "critical"}:
+                severity = "info"
+            cwe = value.get("cwe")
+            identity = hashlib.sha256(f"{rule}:{asset}:{title}".encode()).hexdigest()[:16]
+            findings.append(Finding(
+                id=identity, asset=asset, rule=rule, title=title, severity=severity, status="suspected",
+                cwe=str(cwe)[:40] if cwe else None,
+                evidence_ids=[evidence_id],
+                explanation=str(value.get("explanation") or title)[:3000],
+                remediation=str(value.get("remediation") or "Review the scanner evidence, fix the reported condition, and rerun the scan.")[:2000],
+                validation="Active scanner observation recorded through the engagement broker; exploitability is unverified until independently reproduced.",
+            ).model_dump())
+        except (ValueError, TypeError, KeyError):
+            continue
+    return clean(findings)
+
+
 def tool_findings(data, evidence_id):
     tool = data.get("action", {}).get("tool")
     result = data.get("result", {})
@@ -64,6 +93,8 @@ def tool_findings(data, evidence_id):
         ).model_dump() for item in result.get("candidates", [])]
     elif tool == "findings.record":
         values = result.get("findings", [])
+    elif tool in {"web.nuclei", "web.zap"}:
+        return web_findings(result, evidence_id, tool)
     elif tool == "python.run" and result.get("exit_code") == 0:
         try:
             output = json.loads(result.get("stdout", ""))

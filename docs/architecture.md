@@ -103,7 +103,7 @@ Docker isolation is appropriate for reviewed scanner binaries and controlled fix
 | Nmap connect profile | Approved TCP service discovery | Explicit IP/port scope; no broad scripts or unrestricted options | M4 |
 | Controlled validation | Reproduce a specific finding or authorization flaw | Lab fixtures/test accounts, negative controls, minimal data access | M3–M4 |
 
-Adapter names here are Argo design concepts, not commands implemented today. Check tool licensing, ARM64 availability, telemetry defaults, arguments, and exit semantics when integrating. Store raw scanner output locally before normalization only if it is already redacted; secrets must not appear in the model context or report.
+Adapter names here are Argo design concepts: curated Nuclei and ZAP baseline are implemented in `webscanners.py` and run only through the scoped broker as described in [isolated-agent.md](isolated-agent.md). Check tool licensing, ARM64 availability, telemetry defaults, arguments, and exit semantics when integrating. Store raw scanner output locally before normalization only if it is already redacted; secrets must not appear in the model context or report.
 
 Business-logic/API testing needs more than scanners: operator-provided API schemas, distinct test roles, seeded objects, an authorization matrix, and specific allowed actions. Confirm an access-control defect using a fixture/test object and a correct denial control. Report missing account coverage explicitly.
 

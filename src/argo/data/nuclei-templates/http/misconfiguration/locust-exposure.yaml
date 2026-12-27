@@ -1,0 +1,47 @@
+id: locust-exposure
+
+info:
+  name: Locust Exposure
+  author: DhiyaneshDK,bhutch
+  severity: medium
+  description: Locust is exposed.
+  classification:
+    cpe: cpe:2.3:a:locust:locust:*:*:*:*:*:*:*:*
+  metadata:
+    verified: true
+    max-request: 1
+    vendor: locust
+    product: locust
+    shodan-query: title:"Locust"
+  tags: exposure,locust,misconfig,vuln
+
+http:
+  - method: GET
+    path:
+      - '{{BaseURL}}'
+
+    matchers-condition: and
+    matchers:
+      - type: regex
+        part: body
+        regex:
+          - '<title>Locust(?: for.+)?</title>'
+
+      - type: word
+        part: body
+        words:
+          - 'locust.js'
+          - 'window.templateArgs'
+          - 'Charts</a>'
+        condition: or
+
+      - type: word
+        part: body
+        words:
+          - 'window.theme ='
+        negative: true
+
+      - type: status
+        status:
+          - 200
+# digest: 490a004630440220329f0ef3257e6990f074c3b64140b84ce97dfe7fd7b4186d70339300e068075f02205660af37f95d2c283a69bd173fb9360a2328ed1fa3b71f372e988051ba0fc0f3:922c64590222798bb761d5b6d8e72950

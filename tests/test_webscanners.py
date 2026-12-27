@@ -1,0 +1,398 @@
+import hashlib
+import http.client
+import json
+import stat
+import threading
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+import pytest
+
+from argo.agent import web_tool_schemas
+from argo.agent_findings import tool_findings
+from argo.contracts import Actions, Engagement, Limits, Scope
+from argo.evidence import EvidenceStore, read_evidence
+from argo.network import HTTPBroker
+from argo.scope import ScopeError, authorize
+from argo.webagent import WebSession
+from argo.webproxy import BrokerProxy
+from argo.webscanners import (
+    deduplicate,
+    normalize_nuclei,
+    normalize_zap,
+    scan_web,
+    verify_templates,
+)
+
+
+@contextmanager
+def target():
+    class Handler(BaseHTTPRequestHandler):
+        def send(self, body, status=200, mime="text/plain", headers=None):
+            payload = body.encode()
+            self.send_response(status)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(payload)))
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def route(self, send_body):
+            path = urlsplit(self.path).path
+            body, status, mime, headers = "missing", 404, "text/plain", None
+            if path == "/":
+                body, status, mime = "<html>home</html>", 200, "text/html"
+            elif path == "/deep":
+                body, status = "deep leaf", 200
+            elif path == "/logout":
+                body, status = "excluded route", 200
+            elif path == "/redirect":
+                body, status, headers = "", 302, {"Location": "/deep"}
+            payload = body.encode()
+            self.send_response(status)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(payload)))
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
+            self.end_headers()
+            if send_body:
+                self.wfile.write(payload)
+
+        def do_GET(self):
+            self.route(True)
+
+        def do_HEAD(self):
+            self.route(False)
+
+        def log_message(self, *_):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def engage(endpoint, validate=True, budget=50, seconds=60, excluded=("/logout", "/payments")):
+    config = Engagement(
+        id="web-scan",
+        purpose="Owned local fixture",
+        scope=Scope(
+            web_origins=[endpoint],
+            http_methods=["GET", "HEAD", "OPTIONS"],
+            excluded_path_prefixes=list(excluded),
+        ),
+        actions=Actions(local_audit=False, web_observe=True, web_validate=validate),
+        limits=Limits(
+            max_requests_per_second_per_target=10,
+            max_total_target_requests=budget,
+            max_tool_seconds=seconds,
+        ),
+    )
+    return authorize(config, "test", "fixture")
+
+
+def make_session(tmp_path, endpoint, **options):
+    store = EvidenceStore(tmp_path / "state", "web-scanners", "a" * 64, 60)
+    return WebSession(engage(endpoint, **options), store, lambda: None)
+
+
+def template_fixture(tmp_path, body=None):
+    directory = tmp_path / "templates"
+    directory.mkdir(exist_ok=True)
+    body = body or (
+        "id: argo-fixture-leaf\n"
+        "info:\n"
+        "  name: Fixture leaf marker\n"
+        "  author: argo-fixture\n"
+        "  severity: low\n"
+        "  description: Fixture template for the Argo scan test.\n"
+        "  remediation: Fixture remediation.\n"
+        "  classification:\n"
+        "    cwe-id: CWE-200\n"
+        "http:\n"
+        "  - method: GET\n"
+        "    path:\n"
+        "      - '{{BaseURL}}/deep'\n"
+        "    matchers:\n"
+        "      - type: word\n"
+        "        words:\n"
+        "          - 'deep leaf'\n"
+    )
+    name = "http/argo-fixture-leaf.yaml"
+    path = directory / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    lines = f"{digest}  {name}\n"
+    manifest = {
+        "templates": {
+            "source": {"repo": "https://example.invalid/templates", "commit": "0" * 40},
+            "aggregate_sha256": hashlib.sha256(lines.encode()).hexdigest(),
+            "files": [{"path": name, "sha256": digest, "size_bytes": path.stat().st_size}],
+        }
+    }
+    manifest_path = tmp_path / "templates.lock.json"
+    manifest_path.write_text(json.dumps(manifest))
+    return directory, manifest_path
+
+
+def test_proxy_allows_only_brokered_in_scope_requests(tmp_path):
+    with target() as endpoint:
+        session = make_session(tmp_path, endpoint)
+        broker = HTTPBroker(session.engagement)
+        proxy = BrokerProxy(broker).start()
+        try:
+            connection = http.client.HTTPConnection(proxy.host, proxy.port, timeout=10)
+            connection.request("GET", endpoint + "/deep")
+            response = connection.getresponse()
+            assert response.status == 200 and response.read() == b"deep leaf"
+            connection.close()
+            for method, url, status in (
+                ("GET", endpoint + "/logout", 403),
+                ("GET", "http://127.0.0.1:9/x", 403),
+                ("POST", endpoint + "/", 405),
+                ("DELETE", endpoint + "/", 405),
+                ("CONNECT", "example.com:443", 501),
+                ("GET", "relative/path", 403),
+            ):
+                connection = http.client.HTTPConnection(proxy.host, proxy.port, timeout=10)
+                connection.request(method, url)
+                response = connection.getresponse()
+                assert response.status == status, (method, url, response.status)
+                response.read()
+                connection.close()
+            connection = http.client.HTTPConnection(proxy.host, proxy.port, timeout=10)
+            connection.request("HEAD", endpoint + "/deep")
+            response = connection.getresponse()
+            assert response.status == 200 and response.read() == b""
+            connection.close()
+            assert broker.requests == 2
+            assert proxy.denied_count == 6
+            assert any("outside the authorized scope" in item["reason"] for item in proxy.denied)
+            assert any("CONNECT" in item["reason"] for item in proxy.denied)
+        finally:
+            proxy.stop()
+
+
+def test_proxy_enforces_request_budget_and_counts(tmp_path):
+    with target() as endpoint:
+        session = make_session(tmp_path, endpoint, budget=1)
+        broker = HTTPBroker(session.engagement)
+        proxy = BrokerProxy(broker).start()
+        try:
+            connection = http.client.HTTPConnection(proxy.host, proxy.port, timeout=10)
+            connection.request("GET", endpoint + "/deep")
+            assert connection.getresponse().status == 200
+            connection.close()
+            connection = http.client.HTTPConnection(proxy.host, proxy.port, timeout=10)
+            connection.request("GET", endpoint + "/deep")
+            response = connection.getresponse()
+            assert response.status == 429
+            assert b"budget exhausted" in response.read()
+            connection.close()
+            assert broker.requests == 1 and proxy.denied_count == 1
+        finally:
+            proxy.stop()
+
+
+def test_template_manifest_detects_change_and_extra_file(tmp_path):
+    directory, manifest = template_fixture(tmp_path)
+    verified = verify_templates(manifest, directory)
+    assert verified["count"] == 1 and verified["revision"] == "0" * 40
+    path = directory / "http/argo-fixture-leaf.yaml"
+    original = path.read_text()
+    path.write_text(original + "# tampered\n")
+    with pytest.raises(ValueError, match="changed"):
+        verify_templates(manifest, directory)
+    path.write_text(original)
+    extra = directory / "http/extra.yaml"
+    extra.write_text("id: extra\n")
+    with pytest.raises(ValueError, match="does not match"):
+        verify_templates(manifest, directory)
+    extra.unlink()
+    data = json.loads(manifest.read_text())
+    data["templates"]["files"][0]["sha256"] = "0" * 64
+    manifest.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="changed"):
+        verify_templates(manifest, directory)
+
+
+def test_scanner_normalizes_outputs():
+    nuclei = normalize_nuclei(
+        [
+            {
+                "template-id": "exposed-env",
+                "info": {
+                    "name": "Exposed environment file",
+                    "severity": "high",
+                    "description": "A .env file is exposed.",
+                    "remediation": "Remove the file from the web root.",
+                    "classification": {"cwe-id": ["CWE-538"]},
+                },
+                "matched-at": "http://127.0.0.1:1/.env",
+            },
+            {"template-id": "bad", "info": {}, "matched-at": "not-a-url"},
+        ],
+        "http://127.0.0.1:1",
+    )
+    assert len(nuclei) == 1
+    assert nuclei[0]["rule"] == "nuclei.exposed-env"
+    assert nuclei[0]["severity"] == "high" and nuclei[0]["cwe"] == "CWE-538"
+    assert nuclei[0]["path"] == "http://127.0.0.1:1/.env"
+    zap = normalize_zap(
+        {
+            "site": [
+                {
+                    "@name": "http://127.0.0.1:1",
+                    "alerts": [
+                        {
+                            "pluginid": "10020",
+                            "alert": "Missing Anti-clickjacking Header",
+                            "riskcode": "2",
+                            "cweid": "1021",
+                            "desc": "No X-Frame-Options header.",
+                            "solution": "Set X-Frame-Options or CSP frame-ancestors.",
+                            "instances": [
+                                {"uri": "http://127.0.0.1:1/a"},
+                                {"uri": "http://127.0.0.1:1/b"},
+                            ],
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+    assert len(zap) == 2
+    assert zap[0]["rule"] == "zap.10020" and zap[0]["severity"] == "medium"
+    assert zap[0]["cwe"] == "CWE-1021" and zap[1]["path"].endswith("/b")
+    assert len(deduplicate(zap + zap)) == 2
+    with pytest.raises(ValueError, match="no site list"):
+        normalize_zap({"alerts": []})
+
+
+def test_scan_requires_validation_and_scope(tmp_path):
+    with target() as endpoint:
+        session = make_session(tmp_path, endpoint, validate=False)
+        with pytest.raises(ScopeError, match="Active web validation is not enabled"):
+            scan_web("nuclei", session, endpoint + "/deep")
+        session = make_session(tmp_path, endpoint)
+        with pytest.raises(ScopeError, match="outside the authorized scope"):
+            scan_web("nuclei", session, "http://127.0.0.1:9/deep")
+        with pytest.raises(ScopeError, match="excluded"):
+            scan_web("nuclei", session, endpoint + "/logout")
+        schemas = web_tool_schemas(session.engagement)
+        assert {"web.request", "web.crawl", "web.nuclei", "web.zap"} <= schemas.keys()
+        assert "web.nuclei" not in web_tool_schemas(engage(endpoint, validate=False))
+
+
+def test_missing_templates_docker_or_gateway_is_a_gap_not_clean(tmp_path):
+    with target() as endpoint:
+        session = make_session(tmp_path, endpoint)
+        result = scan_web(
+            "nuclei", session, endpoint + "/deep", docker="missing-docker",
+            template_manifest=tmp_path / "absent.json",
+        )
+        assert result["status"] == "unavailable" and result["findings"] == []
+        assert any("curated templates unavailable" in gap for gap in result["gaps"])
+        directory, manifest = template_fixture(tmp_path)
+        result = scan_web(
+            "nuclei", session, endpoint + "/deep", docker="missing-docker",
+            templates=directory, template_manifest=manifest,
+        )
+        assert result["status"] == "unavailable" and result["scan_requests"] == 0
+        assert any("Docker is unavailable" in gap for gap in result["gaps"])
+        stored = read_evidence(session.store.path, result["evidence_id"])
+        assert stored["kind"] == "web_scan" and stored["data"]["status"] == "unavailable"
+        fake = tmp_path / "fake-docker"
+        fake.write_text("#!/bin/sh\necho 'Cannot connect to the Docker daemon' >&2\nexit 1\n")
+        fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+        result = scan_web(
+            "nuclei", session, endpoint + "/deep", docker=str(fake),
+            templates=directory, template_manifest=manifest,
+        )
+        assert result["status"] == "unavailable" and result["findings"] == []
+        assert any("scanner network unavailable" in gap for gap in result["gaps"])
+        assert session.broker.requests == 0
+
+
+def test_web_scanner_findings_become_suspected_with_tool_evidence():
+    result = {
+        "status": "completed",
+        "findings": [
+            {
+                "title": "Missing header",
+                "path": "http://127.0.0.1:1/x",
+                "severity": "medium",
+                "explanation": "Explanation.",
+                "remediation": "Fix it.",
+                "rule": "zap.10020",
+                "cwe": "CWE-1021",
+            }
+        ],
+    }
+    evidence = "b" * 64
+    findings = tool_findings({"action": {"tool": "web.zap"}, "result": result}, evidence)
+    assert len(findings) == 1
+    assert findings[0]["rule"] == "zap.10020" and findings[0]["status"] == "suspected"
+    assert findings[0]["asset"] == "http://127.0.0.1:1/x" and findings[0]["evidence_ids"] == [evidence]
+    failed = {**result, "status": "failed"}
+    assert tool_findings({"action": {"tool": "web.zap"}, "result": failed}, evidence) == []
+
+
+@pytest.mark.live
+def test_live_nuclei_scan_exits_only_through_broker(tmp_path):
+    with target() as endpoint:
+        directory, manifest = template_fixture(
+            tmp_path,
+            (
+                "id: argo-fixture-paths\n"
+                "info:\n"
+                "  name: Fixture deep marker\n"
+                "  author: argo-fixture\n"
+                "  severity: low\n"
+                "  description: Fixture template checking an allowed and an excluded path.\n"
+                "  remediation: Fixture remediation.\n"
+                "  classification:\n"
+                "    cwe-id: CWE-200\n"
+                "http:\n"
+                "  - method: GET\n"
+                "    path:\n"
+                "      - '{{BaseURL}}/deep'\n"
+                "      - '{{BaseURL}}/logout'\n"
+                "    matchers:\n"
+                "      - type: word\n"
+                "        words:\n"
+                "          - 'deep leaf'\n"
+            ),
+        )
+        session = make_session(tmp_path, endpoint, seconds=60)
+        result = scan_web("nuclei", session, endpoint + "/", templates=directory, template_manifest=manifest)
+        assert result["status"] == "completed", result["gaps"]
+        assert result["scan_requests"] >= 1 and result["denied_requests"] >= 1
+        assert any("refused by the broker" in gap for gap in result["gaps"])
+        assert any(item["rule"] == "nuclei.argo-fixture-paths" and item["path"].endswith("/deep")
+                   for item in result["findings"])
+        assert not any(item["path"].endswith("/logout") for item in result["findings"])
+        stored = read_evidence(session.store.path, result["evidence_id"])
+        assert stored["data"]["image"].endswith("@sha256:d76713284ad05000fe3450beb63e3eb57f082d25756b6c9ca451e6d9bd7543fc")
+
+
+@pytest.mark.live
+def test_live_zap_baseline_exits_only_through_broker(tmp_path):
+    with target() as endpoint:
+        session = make_session(tmp_path, endpoint, seconds=180)
+        result = scan_web("zap", session, endpoint + "/")
+        assert result["status"] == "completed", result["gaps"]
+        assert result["scan_requests"] >= 1 and result["records"] == 1
+        assert result["image"].endswith("@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c")
+        assert all(item["path"].startswith(endpoint) for item in result["findings"])
+        stored = read_evidence(session.store.path, result["evidence_id"])
+        assert stored["data"]["tool"] == "zap" and stored["data"]["status"] == "completed"
