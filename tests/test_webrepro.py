@@ -270,6 +270,7 @@ def test_scripted_web_engagement_gate_and_report_separation(tmp_path, monkeypatc
                         state["test_evidence_id"] = item["verification"].get("test_evidence_id")
 
         with endpoint("ollama", replies=lambda _: ASSESSMENT) as (local, _), endpoint("openai", replies=respond) as (coding, _):
+            coding = coding.model_copy(update={"context_window": 65536})
             monkeypatch.setattr("argo.inference.ENDPOINT", local.base_url)
             result = run_agent(
                 "Run the declared authorization matrix, verify findings and report", tmp_path / "runs",
