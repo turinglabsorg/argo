@@ -84,6 +84,20 @@ from argo.scope import check_authorization
 from argo.test_database import database_mode
 from argo.webagent import MAX_DEPTH, MAX_PAGES, WebSession
 from argo.webmatrix import run_matrix
+from argo.webrepro import (
+    GUIDANCE as WEB_REPRO_GUIDANCE,
+)
+from argo.webrepro import (
+    TOOLS as WEB_REPRO_TOOLS,
+)
+from argo.webrepro import (
+    apply_web_result,
+    ensure_web_review,
+    is_web_finding,
+    run_web_probes,
+    web_verdict,
+    web_verdict_guidance,
+)
 from argo.webscanners import TOOLS as SCAN_TOOLS
 from argo.webscanners import scan_web
 from argo.workspace import Workspace, project_directory, validate_files, validate_path
@@ -95,6 +109,21 @@ DEFAULT_TASK_DEADLINE = 14400
 def obj(properties=None):
     properties = properties or {}
     return {"type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}
+
+
+def verification_groups(findings):
+    groups = {"confirmed": [], "rejected": [], "hypotheses": [], "incomplete": []}
+    for item in findings:
+        current = state(item)
+        if item.get("status") == "confirmed" or current in {"reproduced", "fixed"}:
+            groups["confirmed"].append(item)
+        elif item.get("status") == "rejected" or current == "refuted":
+            groups["rejected"].append(item)
+        elif current == "inconclusive" or item.get("status") == "inconclusive":
+            groups["incomplete"].append(item)
+        else:
+            groups["hypotheses"].append(item)
+    return groups
 
 
 def action_validation_error(error):
@@ -478,9 +507,11 @@ def run_agent(
             apply_review(findings, result, identity)
         if name in {"findings.test", "findings.verdict", "findings.defer"}:
             apply_result(selected_finding(findings, result["finding_id"]), name, result, identity)
-        if name == "findings.test":
+        if name in {"findings.web_test", "findings.web_verdict"}:
+            apply_web_result(selected_finding(findings, result["finding_id"]), name, result, identity)
+        if name in {"findings.test", "findings.web_test"}:
             finding_test_results[identity] = result
-        if additional or result.get("cve_assessments") or result.get("finding_review") or name in {"findings.test", "findings.verdict", "findings.defer"}:
+        if additional or result.get("cve_assessments") or result.get("finding_review") or name in {"findings.test", "findings.verdict", "findings.defer", "findings.web_test", "findings.web_verdict"}:
             store.set("finding_count", len(findings))
             progress("findings", findings=findings)
         events.append({"tool": name, "evidence_id": identity, "exit_code": result.get("exit_code"), "model": result.get("model"), "status": result.get("status", "complete"), "test_hashes": result.get("test_hashes")})
@@ -505,6 +536,7 @@ def run_agent(
                 catalog.pop(tool)
         if web_enabled:
             catalog.update(web_tool_schemas(engagement))
+            catalog.update(WEB_REPRO_TOOLS)
             gaps.append(
                 "Web tools accept only the engagement's declared origins, methods and request budget;"
                 + (
@@ -647,7 +679,7 @@ def run_agent(
                     **({"repeated_reads": repeated_reads(read_counts)} if repeated_reads(read_counts) else {}),
                 }
                 opening = [
-                    {"role": "system", "content": SYSTEM + VERIFICATION_GUIDANCE + (SKIPPED_REVIEW_GUIDANCE if skip_local_reviews else REVIEW_GUIDANCE) + (AUDIT_GUIDANCE if audit_only else "") + (LARGE_PROJECT_GUIDANCE if large_project else "") + (WEB_GUIDANCE if web_enabled else "") + "\nTool argument schemas:\n" + json.dumps(catalog)},
+                    {"role": "system", "content": SYSTEM + VERIFICATION_GUIDANCE + (SKIPPED_REVIEW_GUIDANCE if skip_local_reviews else REVIEW_GUIDANCE) + (AUDIT_GUIDANCE if audit_only else "") + (LARGE_PROJECT_GUIDANCE if large_project else "") + (WEB_GUIDANCE if web_enabled else "") + (WEB_REPRO_GUIDANCE if web_enabled else "") + "\nTool argument schemas:\n" + json.dumps(catalog)},
                     {"role": "user", "content": json.dumps({"operator_task": task, "workspace_mode": ("large project mounted read/write" if large_project else "project mounted read/write") if project else "disposable copy", "initial_files": list(seed)[:30], "initial_file_count": len(seed), **({"project_map": {"file_count": project_map["file_count"], "total_bytes": project_map["total_bytes"], "truncated": project_map["truncated"], "working_set_budget": project_map["working_set_budget"], "focused_paths": sorted(tracked)}} if large_project else {})})},
                 ]
                 closing = {"role": "user", "content": "Continue with the next action from the latest result. Do not repeat completed work.\nController status:\n" + json.dumps(context)}
@@ -689,7 +721,7 @@ def run_agent(
                             progress("findings", findings=findings)
                         pending = [item["id"] for item in findings if state(item) not in RESOLVED]
                         if pending:
-                            raise ValueError("Verify every finding before finishing. Create regression/control tests, run findings.test and findings.verdict; record actual blockers with findings.defer.")
+                            raise ValueError("Verify every finding before finishing. Create regression/control tests, run findings.test and findings.verdict; record actual blockers with findings.defer." + (" Web findings use findings.web_test and findings.web_verdict." if any(is_web_finding(item) for item in findings if item["id"] in pending) else ""))
                         if not skip_local_reviews and missing_reviews(findings):
                             raise ValueError("Conclusive findings require Qwen's bound finding review and verified fixes also require its fix review. Call findings.verdict to obtain the mandatory review.")
                         changed = {path for path in seed.keys() | final_files.keys() if seed.get(path) != final_files.get(path)}
@@ -892,6 +924,30 @@ def run_agent(
 
                         track(arguments["source_paths"] + list(arguments["tests"].values()))
                         result = run_tests(workspace, item, arguments, record_case, export=snapshot if large_project else None)
+                    elif name == "findings.web_test" and web_session is not None:
+                        item = selected_finding(findings, arguments["finding_id"])
+                        result = run_web_probes(web_session, item, arguments)
+                    elif name == "findings.web_verdict" and web_session is not None:
+                        if audit_only and arguments["interpretation"] == "fixed":
+                            raise ValueError("Audit-only runs cannot record verified fixes. Use reproduced, refuted, inconclusive, or findings.defer.")
+                        item = selected_finding(findings, arguments["finding_id"])
+                        if not is_web_finding(item):
+                            raise ValueError("findings.web_verdict applies only to web findings")
+                        if not any(event["tool"] == "findings.web_test" and event["evidence_id"] == arguments["test_evidence_id"] for event in events):
+                            raise ValueError("Verdict requires actual findings.web_test evidence from this run")
+                        test_result = read_evidence(store.path, arguments["test_evidence_id"])["data"]["result"]
+                        result = web_verdict(item, arguments, test_result)
+                        if arguments["interpretation"] != "inconclusive" and not skip_local_reviews:
+                            deadline = ceiling
+                            result["review_evidence_id"] = ensure_web_review(
+                                item, arguments, test_result, store.path,
+                                record_result=lambda reviewed: record_tool({"tool": "security.review", "arguments": {"model": "qwen", "finding_id": item["id"], "phase": reviewed["finding_review"]["phase"]}}, reviewed, step + 1),
+                                check=check, on_progress=lambda **details: progress("security.review", QWEN, **details),
+                            )
+                            assessment = read_evidence(store.path, result["review_evidence_id"])["data"]["result"]
+                            result["review"] = {key: assessment[key] for key in ("model", "decision", "summary", "test_assessment", "remaining_concerns")}
+                        elif skip_local_reviews:
+                            result["review_status"] = "skipped_by_operator"
                     elif name == "findings.verdict":
                         if audit_only and arguments["interpretation"] == "fixed":
                             raise ValueError("Audit-only runs cannot record verified fixes. Use reproduced, refuted, inconclusive, or findings.defer.")
@@ -963,6 +1019,8 @@ def run_agent(
                     visible = cve_page(result, arguments.get("offset", 0)) if name == "security.cves" else (inventory_summary(result) if name == "security.inventory" else result)
                     if name == "findings.test":
                         visible = {**test_observation(result), "verdict_guidance": verdict_guidance(selected_finding(findings, result["finding_id"]), result, require_review=not skip_local_reviews)}
+                    elif name == "findings.web_test":
+                        visible = {key: value for key, value in result.items() if key not in {"probes"}} | {"probes": result["probes"], "verdict_guidance": web_verdict_guidance(selected_finding(findings, result["finding_id"]), result, require_review=not skip_local_reviews)}
                     text = json.dumps(clean(visible))
                     observation = {"action": action, "untrusted_result": text, "evidence_id": identity}
                     observations.append(observation)
@@ -1047,6 +1105,7 @@ def run_agent(
                     "The evidence budget was exhausted before the final workspace snapshot could be recorded."
                     " The report, the findings and the exported code are complete; the snapshot has no evidence ID."
                 )
+            groups = verification_groups(findings)
             report = {
                 "kind": "isolated_agent", "run_id": store.run_id, "engagement_id": "isolated-agent", "status": status,
                 "summary": summary, "findings": findings, "coverage_gaps": gaps, "tools": events,
@@ -1079,18 +1138,26 @@ def run_agent(
                 },
                 "independent_validation": validation_result,
                 "finding_verification": queue(findings, limit=0),
+                "verification_groups": {name: [item["id"] for item in items] for name, items in groups.items()},
             }
             write_private(store.path / "report.json", json.dumps(clean(report), indent=2) + "\n")
-            lines = ["# Argo isolated agent", "", "Status: " + status, "", summary, "", "## Findings", ""]
+            lines = ["# Argo isolated agent", "", "Status: " + status, "", summary, ""]
             if skip_local_reviews:
                 lines[4:4] = ["Local reviews: skipped by operator. No Qwen finding/fix approval; runtime test gates remain enforced.", ""]
             if audit_only:
                 lines[4:4] = ["Audit: findings and report only. Production source was not repaired in this run.", ""]
             if not skip_local_reviews and policy["inference"]["local_endpoint_scope"] != "loopback":
                 lines[4:4] = ["Specialist inference endpoint: " + policy["inference"]["local_endpoint"] + " (not this computer).", ""]
-            for item in findings:
-                lines += [f"### {item['title']}", "", f"{item['status']} · {item['severity']} · {item['asset']}", "", item["explanation"], "", "Remediation: " + item["remediation"], "", "Evidence: " + ", ".join(item["evidence_ids"]), ""]
-                lines += [description(item), ""]
+            lines += ["## Findings", ""]
+            for heading, name in (("Confirmed", "confirmed"), ("Hypotheses", "hypotheses"), ("Rejected", "rejected"), ("Incomplete checks", "incomplete")):
+                lines += ["### " + heading, ""]
+                for item in groups[name]:
+                    lines += [f"#### {item['title']}", "", f"{item['status']} · {item['severity']} · {item['asset']}", "", item["explanation"], "", "Remediation: " + item["remediation"], "", "Evidence: " + ", ".join(item["evidence_ids"]), ""]
+                    lines += [description(item), ""]
+                if name == "incomplete":
+                    lines += [f"- Incomplete check: {gap}" for gap in gaps]
+                if not groups[name] and not (name == "incomplete" and gaps):
+                    lines += ["None.", ""]
             if provider_usage_events:
                 totals = report["usage_summary"]
                 measured = totals["cache_measured_responses"]
@@ -1100,7 +1167,7 @@ def run_agent(
                 lines.append("")
             lines += ["## Tool evidence", ""]
             lines += [f"- `{event['tool']}`: `{event['evidence_id']}` (exit: {event['exit_code']})" for event in events]
-            lines += ["", "## Artifacts", "", "Files were changed directly in the mounted project: " + str(project) if project else "Disposable workspace; original projects were not changed.", "Code snapshot: `code/`. Changes: `changes.diff`.", "", "Security reviews are hypotheses. Test results apply only to the executed tests; generated tests are not independent proof of security.", "", *gaps]
+            lines += ["", "## Artifacts", "", "Files were changed directly in the mounted project: " + str(project) if project else "Disposable workspace; original projects were not changed.", "Code snapshot: `code/`. Changes: `changes.diff`.", "", "Security reviews are hypotheses. Test results apply only to the executed tests; generated tests are not independent proof of security.", ""]
             write_private(store.path / "report.md", "\n".join(lines) + "\n")
             store.set("status", status)
             store.set("finding_count", len(findings))
