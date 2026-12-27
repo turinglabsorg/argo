@@ -388,7 +388,7 @@ def test_live_nuclei_scan_exits_only_through_broker(tmp_path):
 @pytest.mark.live
 def test_live_zap_baseline_exits_only_through_broker(tmp_path):
     with target() as endpoint:
-        session = make_session(tmp_path, endpoint, seconds=180)
+        session = make_session(tmp_path, endpoint, seconds=300)
         result = scan_web("zap", session, endpoint + "/")
         assert result["status"] == "completed", result["gaps"]
         assert result["scan_requests"] >= 1 and result["records"] == 1

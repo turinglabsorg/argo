@@ -205,7 +205,7 @@ def _docker_arguments(docker_bin, tool, image, container, network_name, timeout_
             "-m",
             "1",
             "-T",
-            str(max(1, math.ceil(timeout_seconds / 60))),
+            str(max(1, min(2, math.ceil(timeout_seconds / 60)))),
             "-z",
             zap_options,
         ]
@@ -386,7 +386,13 @@ def scan_web(tool, session, url, docker="docker", templates=None, template_manif
                 stdout = stdout.decode(errors="replace") if isinstance(stdout, bytes) else stdout
                 stderr = stderr.decode(errors="replace") if isinstance(stderr, bytes) else stderr
             except AdapterTimeoutError:
-                gaps.append(f"{tool}: scan exceeded the {timeout_seconds}s tool deadline")
+                detail = ""
+                if tool == "zap":
+                    try:
+                        detail = _reason((Path(output_directory) / "zap.out").read_bytes()[-2000:])
+                    except OSError:
+                        detail = ""
+                gaps.append(f"{tool}: scan exceeded the {timeout_seconds}s tool deadline" + (f" ({detail})" if detail else ""))
                 exit_code, stdout, stderr = None, "", ""
             except (OSError, ValueError) as exc:
                 gaps.append(f"{tool}: scanner failed ({redact(str(exc))[:200]})")
