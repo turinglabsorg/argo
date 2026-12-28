@@ -39,7 +39,7 @@ def main():
     sub.add_argument("--no-mcp", action="store_true")
     sub.add_argument("--skip-local-reviews", action="store_true", help="Skip local specialists and Qwen approval for this run; retain all runtime test gates")
     sub.add_argument("--audit", action="store_true", help="Findings and report only; dedicated tests allowed, production source is read-only")
-    sub.add_argument("--deadline", type=float, help="Task deadline in hours (default 4); the run stops cleanly when it expires")
+    sub.add_argument("--deadline", type=float, help="Task deadline in hours (default 0.5, the product budget); the run stops cleanly when it expires")
     sub.add_argument("--test-database", choices=["off", "mongodb"], default="off", help="Start a temporary database on isolated worker loopback")
     sub.add_argument("--intelligence", choices=["offline", "connected"], help="Override saved CVE intelligence mode for this task")
     sub.add_argument("--mcp-profile", type=Path)

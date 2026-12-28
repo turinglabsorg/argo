@@ -104,6 +104,9 @@ from argo.workspace import Workspace, project_directory, validate_files, validat
 
 MAX_ACTION_ERRORS = 5
 DEFAULT_TASK_DEADLINE = 14400
+# Product budget: a usable engagement completes inside 30 minutes. An explicit
+# --deadline overrides it; provider retries and model reviews extend only up to it.
+PRODUCT_DEADLINE_SECONDS = 1800
 
 
 def obj(properties=None):
@@ -437,7 +440,8 @@ def run_agent(
     live = LiveProgress(store.path, store.run_id)
     started = time.monotonic()
     ceiling = task_deadline if task_deadline is not None else DEFAULT_TASK_DEADLINE
-    deadline = ceiling if connected_audit or skip_local_reviews or set(required_reviews) & {ANALYST, QWEN} else min(1800, ceiling)
+    budget = task_deadline if task_deadline is not None else PRODUCT_DEADLINE_SECONDS
+    deadline = min(ceiling, budget)
     policy["task_deadline_seconds"] = ceiling
     status, summary, gaps, events, final_files = "failed", "", [], [], dict(seed)
     context_recoveries, worker_details = [], None
@@ -479,7 +483,7 @@ def run_agent(
         nonlocal deadline
         details = {"operation": operation, "model": coder if operation == "coding" else planner, **event}
         if event["phase"] == "waiting":
-            deadline = min(ceiling, deadline + 360 + event["delay_seconds"])
+            deadline = min(budget, deadline + 360 + event["delay_seconds"])
         identity = store.add("provider_retry", details)
         provider_retry_events.append(identity)
         progress("provider retry", details["model"], provider_retry=details)
@@ -857,7 +861,7 @@ def run_agent(
                         advisory_context = review_context(cve_catalog or {}, arguments["paths"], arguments.get("candidate_ids"))
                         track(arguments["paths"])
                         files = {validate_path(path): workspace.call("read", path=path)["content"] for path in arguments["paths"]}
-                        deadline = ceiling
+                        deadline = min(ceiling, budget)
                         reviews = []
 
                         def completed(model, result):
@@ -882,7 +886,7 @@ def run_agent(
                         files = {validate_path(path): workspace.call("read", path=path)["content"] for path in arguments["paths"]}
                         model = SPECIALISTS[arguments["model"]]
                         if model in {ANALYST, QWEN}:
-                            deadline = ceiling
+                            deadline = min(ceiling, budget)
                         progress(name, model)
                         try:
                             result = {"model": model, **review(
@@ -938,7 +942,7 @@ def run_agent(
                         test_result = read_evidence(store.path, arguments["test_evidence_id"])["data"]["result"]
                         result = web_verdict(item, arguments, test_result)
                         if arguments["interpretation"] != "inconclusive" and not skip_local_reviews:
-                            deadline = ceiling
+                            deadline = min(ceiling, budget)
                             result["review_evidence_id"] = ensure_web_review(
                                 item, arguments, test_result, store.path,
                                 record_result=lambda reviewed: record_tool({"tool": "security.review", "arguments": {"model": "qwen", "finding_id": item["id"], "phase": reviewed["finding_review"]["phase"]}}, reviewed, step + 1),
@@ -958,7 +962,7 @@ def run_agent(
                         test_result = read_evidence(store.path, arguments["test_evidence_id"])["data"]["result"]
                         result = verdict(item, arguments, test_result)
                         if arguments["interpretation"] != "inconclusive" and not skip_local_reviews:
-                            deadline = ceiling
+                            deadline = min(ceiling, budget)
                             result["review_evidence_id"] = ensure_review(
                                 item, arguments, test_result, workspace, store.path,
                                 record_result=lambda reviewed: record_tool({"tool": "security.review", "arguments": {"model": "qwen", "finding_id": item["id"], "phase": reviewed["finding_review"]["phase"]}}, reviewed, step + 1),
@@ -1140,6 +1144,14 @@ def run_agent(
                 "finding_verification": queue(findings, limit=0),
                 "verification_groups": {name: [item["id"] for item in items] for name, items in groups.items()},
             }
+            verification_index = None
+            try:
+                from argo.finding_scripts import build_verification
+                verification_index = build_verification(store.path, findings, store.run_id)
+            except Exception as exc:
+                gaps.append(f"Finding re-verification scripts were not generated: {exc}")
+            if verification_index is not None:
+                report["verification"] = verification_index
             write_private(store.path / "report.json", json.dumps(clean(report), indent=2) + "\n")
             lines = ["# Argo isolated agent", "", "Status: " + status, "", summary, ""]
             if skip_local_reviews:
@@ -1167,6 +1179,11 @@ def run_agent(
                 lines.append("")
             lines += ["## Tool evidence", ""]
             lines += [f"- `{event['tool']}`: `{event['evidence_id']}` (exit: {event['exit_code']})" for event in events]
+            if verification_index is not None:
+                lines += ["", "## Finding re-verification", "", "Scripts in `verification/` re-run the locked probes of each finding against the live target (CONFIRMED / REFUTED / INCONCLUSIVE, exit 0/1/2; authenticated roles need `ARGO_VERIFY_<ROLE>_TOKEN`).", ""]
+                for entry in verification_index["findings"]:
+                    lines.append(f"- `{entry['finding_id']}` {entry['title']} ({entry['status']} / {entry['severity']}): " + (f"`{entry['script']}`" if entry["verifiable"] else f"not verifiable - {entry['reason']}"))
+                lines.append("")
             lines += ["", "## Artifacts", "", "Files were changed directly in the mounted project: " + str(project) if project else "Disposable workspace; original projects were not changed.", "Code snapshot: `code/`. Changes: `changes.diff`.", "", "Security reviews are hypotheses. Test results apply only to the executed tests; generated tests are not independent proof of security.", ""]
             write_private(store.path / "report.md", "\n".join(lines) + "\n")
             store.set("status", status)
