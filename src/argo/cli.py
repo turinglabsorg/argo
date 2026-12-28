@@ -10,6 +10,7 @@ from argo.agent import import_sources, restore, run_agent
 from argo.agent_findings import carried_findings
 from argo.agent_models import MODELS
 from argo.config import ConfigError, apply, resolve
+from argo.providers import SETTINGS, load_settings, save_local_endpoint, save_reviewer
 from argo.contracts import Actions, Engagement, Scope
 from argo.controller import run
 from argo.evidence import read_state, redact, verify
@@ -29,6 +30,10 @@ def main():
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("tui").add_argument("file", nargs="?", type=Path)
     commands.add_parser("doctor")
+    models = commands.add_parser("models", help="Show or set inference endpoints and reviewer profiles")
+    models.add_argument("--settings", type=Path, default=SETTINGS, help="Model settings file (default: ~/.argo/models.json)")
+    models.add_argument("--set-reviewer", nargs=2, metavar=("ROLE", "PROFILE"), help="Point reviewer ROLE (qwen, foundation, vulnllm) at an existing profile")
+    models.add_argument("--set-endpoint", metavar="URL", help="Set the specialist inference endpoint used when no reviewer profile is selected")
     commands.add_parser("runs")
     sub = commands.add_parser("agent", help="Run the agent in an offline Docker workspace")
     sub.add_argument("task")
@@ -104,6 +109,18 @@ def main():
         if args.command == "doctor":
             apply(resolve())
             output = doctor()
+        elif args.command == "models":
+            if args.set_reviewer:
+                settings = save_reviewer(args.set_reviewer[0], args.set_reviewer[1], args.settings)
+            elif args.set_endpoint:
+                settings = save_local_endpoint(args.set_endpoint, args.settings)
+            else:
+                settings = load_settings(args.settings)
+            output = {"settings": str(args.settings), "active": settings.active,
+                      "local_endpoint": settings.local_endpoint,
+                      "local_context_limit": settings.local_context_limit,
+                      "reviewers": settings.reviewers,
+                      "profiles": [item.model_dump() for item in settings.profiles]}
         elif args.command == "agent":
             engagement = load(args.engagement) if args.engagement else None
             options = {

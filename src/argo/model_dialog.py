@@ -38,6 +38,12 @@ class ModelDialog(ModalScreen):
                 with Vertical(classes="model-field"):
                     yield Label("Credential name")
                     yield Input(profile.credential, id="coding-credential", placeholder="Optional · Hush name")
+                with Vertical(classes="model-field"):
+                    yield Label("Finding review profile")
+                    yield Select([("Local default · Ollama", "__none__")] + [(p.name, p.name) for p in self.settings.profiles], value=self.settings.reviewers.get("qwen", "__none__"), allow_blank=False, id="reviewer-profile")
+                with Vertical(classes="model-field"):
+                    yield Label("Specialist endpoint")
+                    yield Input(self.settings.local_endpoint, id="specialist-endpoint", placeholder="http://127.0.0.1:11434")
                 with Collapsible(title="Advanced", id="coding-advanced"):
                     with Vertical(classes="model-field"):
                         yield Label("Profile name")
@@ -125,6 +131,12 @@ class ModelDialog(ModalScreen):
             profile = self.profile()
             if identity == "coding-save":
                 save_profile(profile, self.settings_path)
+                reviewer = self.query_one("#reviewer-profile", Select).value
+                if reviewer not in (Select.BLANK, "__none__"):
+                    save_reviewer("qwen", reviewer, self.settings_path)
+                endpoint = self.query_one("#specialist-endpoint", Input).value.strip()
+                if endpoint:
+                    save_local_endpoint(endpoint, self.settings_path)
                 self.dismiss(profile)
             elif identity in {"coding-list", "coding-test"}:
                 self.query_one("#coding-result", Static).update("Connecting…")

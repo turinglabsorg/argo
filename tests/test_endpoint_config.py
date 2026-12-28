@@ -280,3 +280,44 @@ def test_project_configuration_drives_the_actual_review_request(tmp_path):
         assert review_response(QWEN, MESSAGES, SCHEMA, lambda: None, profile=finding_review.REVIEWER) == {"ok": True}
     assert records[-1]["body"]["model"] == fixture.model
     assert records[-1]["path"].endswith("/chat/completions")
+
+
+def test_save_reviewer_points_qwen_at_an_endpoint_profile(tmp_path):
+    from argo.providers import save_reviewer
+    path = settings_file(tmp_path)
+    saved = save_reviewer("qwen", "Omen Qwen", path)
+    assert saved.reviewers == {"qwen": "Omen Qwen"}
+    assert saved.active == "Local"  # reviewer selection must not change the coding profile
+    assert load_settings(path).reviewer("qwen").model == "argo-qwen:27b"
+
+
+def test_save_reviewer_rejects_unknown_role_and_profile(tmp_path):
+    from argo.providers import save_reviewer
+    path = settings_file(tmp_path)
+    with pytest.raises(ValueError, match="Reviewer role"):
+        save_reviewer("coder", "Local", path)
+    with pytest.raises(ValueError, match="existing profile"):
+        save_reviewer("qwen", "Undefined", path)
+
+
+def test_save_local_endpoint_sets_specialist_endpoint(tmp_path):
+    from argo.providers import save_local_endpoint
+    path = settings_file(tmp_path)
+    saved = save_local_endpoint(" http://100.64.0.9:11434/ ", path)
+    assert saved.local_endpoint == "http://100.64.0.9:11434"
+    assert load_settings(path).local_endpoint == "http://100.64.0.9:11434"
+    with pytest.raises(ValueError):
+        save_local_endpoint("http://user:secret@omen:11434", path)
+
+
+def test_cli_models_sets_reviewer_and_endpoint(tmp_path, monkeypatch, capsys):
+    from argo.cli import main
+    path = settings_file(tmp_path)
+    monkeypatch.setattr("sys.argv", ["argo", "models", "--settings", str(path), "--set-reviewer", "qwen", "Omen Qwen"])
+    assert main() == 0
+    assert load_settings(path).reviewers == {"qwen": "Omen Qwen"}
+    monkeypatch.setattr("sys.argv", ["argo", "models", "--settings", str(path), "--set-endpoint", "http://127.0.0.1:8000/v1"])
+    assert main() == 0
+    shown = load_settings(path)
+    assert shown.local_endpoint == "http://127.0.0.1:8000/v1"
+    assert shown.reviewers == {"qwen": "Omen Qwen"}
