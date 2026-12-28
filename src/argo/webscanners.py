@@ -1,9 +1,11 @@
 """Curated Nuclei and ZAP baseline scans that exit only through HTTPBroker.
 
-The scanner runs in a container attached to an internal bridge network whose
-gateway is a BrokerProxy. Its only route to the target is the proxy, which
-forwards every request through HTTPBroker so scope, excluded paths, methods,
-pinned addresses, rate limits and the aggregate budget apply unchanged.
+The scanner runs in a container attached to an internal bridge network. Its
+only route to the target is BrokerProxy, bound on the bridge gateway on a
+Linux Docker engine or reached through a hardened relay container on Docker
+Desktop, which forwards every request through HTTPBroker so scope, excluded
+paths, methods, pinned addresses, rate limits and the aggregate budget apply
+unchanged.
 A missing scanner, a refused request, an exhausted budget or invalid output is
 recorded as a coverage gap, never as clean coverage.
 """
@@ -109,6 +111,77 @@ def _exec(arguments, timeout):
     return result.returncode, result.stdout.decode(errors="replace"), result.stderr.decode(errors="replace")
 
 
+RELAY_PORT = 18080
+
+_RELAY_SCRIPT = """import socket, sys, threading
+
+listen_port, upstream_port = int(sys.argv[1]), int(sys.argv[2])
+
+
+def pipe(source, destination):
+    try:
+        while True:
+            chunk = source.recv(65536)
+            if not chunk:
+                break
+            destination.sendall(chunk)
+    except OSError:
+        pass
+    try:
+        destination.shutdown(socket.SHUT_WR)
+    except OSError:
+        pass
+
+
+def handle(client):
+    try:
+        upstream = socket.create_connection(("host.docker.internal", upstream_port), 10)
+    except OSError:
+        client.close()
+        return
+    thread = threading.Thread(target=pipe, args=(upstream, client), daemon=True)
+    thread.start()
+    pipe(client, upstream)
+    client.close()
+    upstream.close()
+
+
+server = socket.socket()
+server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+server.bind(("0.0.0.0", listen_port))
+server.listen(64)
+while True:
+    connection, _ = server.accept()
+    threading.Thread(target=handle, args=(connection,), daemon=True).start()
+"""
+
+
+def _docker_desktop(docker):
+    try:
+        code, out, _ = _exec([docker, "info", "--format", "{{.OperatingSystem}}"], 30)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return code == 0 and "docker desktop" in out.lower()
+
+
+def _start_proxy(broker, gateway, docker="docker"):
+    """Bind the scanner proxy where the scanner container can reach it.
+
+    On a Linux Docker engine the bridge gateway address belongs to the host and
+    is bindable. Docker Desktop (macOS and Windows) keeps the network inside
+    its VM: the gateway is not a host address and a container on an internal
+    network has no route to host.docker.internal either. In that case the proxy
+    listens on loopback only and a relay container, attached to both the
+    internal scanner network and the host-reachable bridge network, is the
+    scanner's sole route to the proxy.
+    """
+    try:
+        return BrokerProxy(broker, host=gateway, port=0).start(), False
+    except OSError:
+        host = "127.0.0.1" if _docker_desktop(docker) else "0.0.0.0"
+        return BrokerProxy(broker, host=host, port=0).start(), True
+
+
 def _reason(output):
     if isinstance(output, bytes):
         output = output.decode(errors="replace")
@@ -116,7 +189,98 @@ def _reason(output):
     return redact(line)[:200]
 
 
-def _docker_arguments(docker_bin, tool, image, container, network_name, timeout_seconds, target, proxy, templates, output_directory, zap_home):
+def _relay_arguments(docker_bin, tool, image, container, proxy_port):
+    arguments = [
+        docker_bin,
+        "run",
+        "-d",
+        "--rm",
+        "--pull",
+        "never",
+        "--name",
+        container,
+        "--network",
+        "bridge",
+        "--read-only",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--pids-limit",
+        "64",
+        "--memory",
+        "128m",
+        "--cpus",
+        "1",
+        "--tmpfs",
+        "/tmp:rw,nosuid,nodev,size=16m",
+        "--add-host",
+        "host.docker.internal:host-gateway",
+    ]
+    if tool == "nuclei":
+        arguments += [
+            "--entrypoint",
+            "sh",
+            image,
+            "-c",
+            f"exec nc -lk -p {RELAY_PORT} -e nc host.docker.internal {proxy_port}",
+        ]
+    else:
+        arguments += [
+            "-e",
+            "HOME=/tmp",
+            "--entrypoint",
+            "python3",
+            image,
+            "-c",
+            _RELAY_SCRIPT,
+            str(RELAY_PORT),
+            str(proxy_port),
+        ]
+    return arguments
+
+
+def _relay_probe(tool):
+    if tool == "nuclei":
+        return ["sh", "-c", f"nc -w 2 127.0.0.1 {RELAY_PORT} < /dev/null > /dev/null 2>&1"]
+    return [
+        "python3",
+        "-c",
+        f"import socket; socket.create_connection(('127.0.0.1', {RELAY_PORT}), 2).close()",
+    ]
+
+
+def _start_relay(docker, tool, image, container, network_name, proxy_port):
+    try:
+        code, out, err = _exec(_relay_arguments(docker, tool, image, container, proxy_port), 30)
+        if code:
+            return None, _reason(err or out)
+        code, out, err = _exec([docker, "network", "connect", network_name, container], 30)
+        if code:
+            return None, _reason(err or out)
+        code, out, err = _exec(
+            [
+                docker,
+                "inspect",
+                "--format",
+                '{{(index .NetworkSettings.Networks "' + network_name + '").IPAddress}}',
+                container,
+            ],
+            30,
+        )
+        address = out.strip()
+        ipaddress.ip_address(address)
+        for _ in range(15):
+            code, _, _ = _exec([docker, "exec", container] + _relay_probe(tool), 10)
+            if code == 0:
+                return address, ""
+            time.sleep(0.2)
+        return None, "relay did not accept connections"
+    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        return None, redact(str(exc))[:200]
+
+
+def _docker_arguments(docker_bin, tool, image, container, network_name, timeout_seconds, target, proxy_host, proxy_port, templates, output_directory, zap_home):
     arguments = [
         docker_bin,
         "run",
@@ -164,7 +328,7 @@ def _docker_arguments(docker_bin, tool, image, container, network_name, timeout_
             "-disable-update-check",
             "-no-interactsh",
             "-proxy",
-            proxy.url,
+            f"http://{proxy_host}:{proxy_port}",
             "-timeout",
             "10",
             "-retries",
@@ -180,8 +344,8 @@ def _docker_arguments(docker_bin, tool, image, container, network_name, timeout_
     else:
         zap_options = (
             f"-config network.connection.httpProxy.enabled=true"
-            f" -config network.connection.httpProxy.host={proxy.host}"
-            f" -config network.connection.httpProxy.port={proxy.port}"
+            f" -config network.connection.httpProxy.host={proxy_host}"
+            f" -config network.connection.httpProxy.port={proxy_port}"
         )
         arguments += [
             "-v",
@@ -370,6 +534,7 @@ def scan_web(tool, session, url, docker="docker", templates=None, template_manif
             zap_home = tempfile.mkdtemp(prefix="argo-zaphome-")
             os.chmod(zap_home, 0o777)
         container = "argo-" + uuid.uuid4().hex
+        relay_container = None
         network_created = False
         try:
             code, out, err = _exec([docker, "network", "create", "--internal", "--driver", "bridge", network_name], 30)
@@ -386,10 +551,24 @@ def scan_web(tool, session, url, docker="docker", templates=None, template_manif
             except ValueError:
                 gaps.append(f"{tool}: scanner gateway address unavailable; scan did not run")
                 return _finish(store, tool, target, image, "unavailable", template_info, gaps, findings, records, broker, before, denied)
-            proxy = BrokerProxy(broker, host=gateway, port=0).start()
+            proxy, relay_needed = _start_proxy(broker, gateway, docker)
+            if relay_needed:
+                relay_container = "argo-relay-" + uuid.uuid4().hex[:12]
+                relay_address, failure = _start_relay(
+                    docker, tool, image, relay_container, network_name, proxy.port
+                )
+                if relay_address is None:
+                    gaps.append(f"{tool}: broker relay unavailable ({failure}); scan did not run")
+                    return _finish(
+                        store, tool, target, image, "unavailable", template_info, gaps, findings,
+                        records, broker, before, denied,
+                    )
+                proxy_host, proxy_port = relay_address, RELAY_PORT
+            else:
+                proxy_host, proxy_port = gateway, proxy.port
             arguments = _docker_arguments(
-                docker, tool, image, container, network_name, timeout_seconds, target, proxy, templates_dir,
-                output_directory, zap_home,
+                docker, tool, image, container, network_name, timeout_seconds, target,
+                proxy_host, proxy_port, templates_dir, output_directory, zap_home,
             )
             try:
                 exit_code, stdout, stderr = command(arguments, timeout_seconds + 10, check)
@@ -471,10 +650,13 @@ def scan_web(tool, session, url, docker="docker", templates=None, template_manif
         finally:
             if proxy is not None:
                 proxy.stop()
-            try:
-                subprocess.run([docker, "rm", "-f", container], capture_output=True, timeout=10)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
+            for name in (container, relay_container):
+                if not name:
+                    continue
+                try:
+                    subprocess.run([docker, "rm", "-f", name], capture_output=True, timeout=10)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
             if network_created:
                 for _ in range(2):
                     try:

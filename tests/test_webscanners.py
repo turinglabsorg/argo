@@ -396,3 +396,119 @@ def test_live_zap_baseline_exits_only_through_broker(tmp_path):
         assert all(item["path"].startswith(endpoint) for item in result["findings"])
         stored = read_evidence(session.store.path, result["evidence_id"])
         assert stored["data"]["tool"] == "zap" and stored["data"]["status"] == "completed"
+
+
+def test_scanner_proxy_uses_relay_on_docker_desktop(monkeypatch):
+    from argo import webscanners
+
+    attempts = []
+
+    class FakeProxy:
+        def __init__(self, broker, host="127.0.0.1", port=0):
+            attempts.append(host)
+            if host == "192.0.2.10":
+                raise OSError(49, "Can't assign requested address")
+            self.host, self.port = host, 45678
+
+        def start(self):
+            return self
+
+        @property
+        def url(self):
+            return f"http://{self.host}:{self.port}"
+
+    monkeypatch.setattr(webscanners, "BrokerProxy", FakeProxy)
+    monkeypatch.setattr(webscanners, "_docker_desktop", lambda docker: True)
+    proxy, relay = webscanners._start_proxy(object(), "192.0.2.10", "docker")
+    assert attempts == ["192.0.2.10", "127.0.0.1"]
+    assert proxy.host == "127.0.0.1" and relay is True
+
+    nuclei_relay = webscanners._relay_arguments("docker", "nuclei", "img", "relay", 45678)
+    assert nuclei_relay[:2] == ["docker", "run"]
+    assert nuclei_relay[nuclei_relay.index("--network") + 1] == "bridge"
+    assert nuclei_relay[nuclei_relay.index("--cap-drop") + 1] == "ALL"
+    assert nuclei_relay[-2] == "-c"
+    assert "nc -lk -p 18080 -e nc host.docker.internal 45678" in nuclei_relay[-1]
+    zap_relay = webscanners._relay_arguments("docker", "zap", "img", "relay", 45678)
+    assert zap_relay[zap_relay.index("--entrypoint") + 1] == "python3"
+    assert zap_relay[-2:] == ["18080", "45678"]
+
+    nuclei = webscanners._docker_arguments(
+        "docker", "nuclei", "img", "container", "net", 60, "http://127.0.0.1:1/",
+        "172.18.0.5", 18080, "/templates", "/out", None,
+    )
+    assert "http://172.18.0.5:18080" in nuclei
+    assert "host.docker.internal" not in nuclei
+    zap = webscanners._docker_arguments(
+        "docker", "zap", "img", "container", "net", 60, "http://127.0.0.1:1/",
+        "172.18.0.5", 18080, None, "/out", "/zaphome",
+    )
+    assert any("httpProxy.host=172.18.0.5" in argument for argument in zap)
+    assert any("httpProxy.port=18080" in argument for argument in zap)
+
+    attempts.clear()
+    proxy, relay = webscanners._start_proxy(object(), "172.18.0.1", "docker")
+    assert proxy.host == "172.18.0.1" and relay is False
+
+    attempts.clear()
+    monkeypatch.setattr(webscanners, "_docker_desktop", lambda docker: False)
+    proxy, relay = webscanners._start_proxy(object(), "192.0.2.10", "docker")
+    assert proxy.host == "0.0.0.0" and relay is True
+
+
+def test_start_relay_connects_network_and_waits_for_listener(monkeypatch):
+    from argo import webscanners
+
+    calls = []
+
+    def fake_exec(arguments, timeout):
+        calls.append(arguments)
+        if arguments[1] == "run":
+            return 0, "relayid\n", ""
+        if arguments[1:3] == ["network", "connect"]:
+            return 0, "", ""
+        if arguments[1] == "inspect":
+            return 0, "172.18.0.7\n", ""
+        if arguments[1] == "exec":
+            return 0, "", ""
+        return 1, "", "unexpected"
+
+    monkeypatch.setattr(webscanners, "_exec", fake_exec)
+    address, failure = webscanners._start_relay("docker", "nuclei", "img", "relay", "argo-scan", 45678)
+    assert address == "172.18.0.7" and failure == ""
+    assert calls[1][:4] == ["docker", "network", "connect", "argo-scan"]
+
+    def failing_exec(arguments, timeout):
+        return 1, "", "docker: relay refused"
+
+    monkeypatch.setattr(webscanners, "_exec", failing_exec)
+    address, failure = webscanners._start_relay("docker", "nuclei", "img", "relay", "argo-scan", 45678)
+    assert address is None and "relay refused" in failure
+
+
+def test_missing_relay_is_a_gap_not_clean(tmp_path, monkeypatch):
+    from argo import webscanners
+
+    with target() as endpoint:
+        session = make_session(tmp_path, endpoint)
+        directory, manifest = template_fixture(tmp_path)
+        fake = tmp_path / "fake-docker"
+        fake.write_text(
+            "#!/bin/sh\n"
+            "case \"$1 $2\" in\n"
+            "  'network create') exit 0;;\n"
+            "  'network inspect') echo 192.0.2.10; exit 0;;\n"
+            "  'network rm') exit 0;;\n"
+            "esac\n"
+            "echo 'relay mode unavailable' >&2\n"
+            "exit 1\n"
+        )
+        fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+        monkeypatch.setattr(webscanners, "_docker_desktop", lambda docker: True)
+        result = scan_web(
+            "nuclei", session, endpoint + "/deep", docker=str(fake),
+            templates=directory, template_manifest=manifest,
+        )
+        assert result["status"] == "unavailable" and result["findings"] == []
+        assert any("broker relay unavailable" in gap for gap in result["gaps"])
+        assert session.broker.requests == 0
