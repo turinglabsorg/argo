@@ -19,7 +19,8 @@ def _make_store(tmp_path):
 def _serve(mapping):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(mapping.get(self.path, 404)); self.end_headers()
+            self.send_response(mapping.get(self.path, 404))
+            self.end_headers()
         def log_message(self, *args):
             pass
     server = HTTPServer(("127.0.0.1", 0), Handler)
@@ -64,7 +65,8 @@ def test_generated_script_exit_codes(tmp_path):
 
 
 def test_unverifiable_finding_gets_honest_script(tmp_path):
-    run_dir = tmp_path / "run"; run_dir.mkdir()
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
     finding = {"id": "c" * 16, "asset": "src/app.py", "rule": "agent.observation", "title": "Suspected issue",
                "severity": "low", "status": "suspected", "verification": {"state": "pending"}}
     index = build_verification(run_dir, [finding], "run-1")

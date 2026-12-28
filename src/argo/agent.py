@@ -387,7 +387,7 @@ def run_agent(
     task, state_root, seed=None, profile=None, use_mcp=True, cancelled=lambda: False,
     on_progress=lambda _: None, max_steps=None, planner=CODER, validation=None, required_reviews=(),
     coding=None, project=None, intelligence_mode="offline", test_database="off", skip_local_reviews=False,
-    audit_only=False, config=None, task_deadline=None, engagement=None, run_id=None,
+    audit_only=False, config=None, task_deadline=None, engagement=None, run_id=None, phase="all",
 ):
     if not isinstance(task, str) or not task.strip() or len(task) > 8000:
         raise ValueError("Provide a task of 1–8000 characters")
@@ -401,6 +401,8 @@ def run_agent(
         raise ValueError("task_deadline must be between 60 seconds and 30 days")
     if skip_local_reviews and required_reviews:
         raise ValueError("Cannot skip local reviews while requiring specialist reviews")
+    if phase not in {"all", "matrix", "scan", "verify"}:
+        raise ValueError("phase must be all, matrix, scan or verify")
     if engagement is not None and not isinstance(engagement, Engagement):
         raise ValueError("engagement must be an Engagement loaded through argo.scope.load")
     web_enabled = engagement is not None and (engagement.actions.web_observe or engagement.actions.web_validate)
@@ -431,6 +433,7 @@ def run_agent(
         "credential_roles": sorted({item.role for item in engagement.credential_refs}),
     } if web_enabled else "disabled"
     policy["audit"] = "findings_and_report_only" if audit_only else "repair_enabled"
+    policy["phase"] = phase
     policy["finding_reviews"] = {"model": reviewer_model(), "required_phases": ["finding", "fix"]}
     policy["local_reviews"] = "skipped_by_operator" if skip_local_reviews else "enabled"
     policy["inference"] = config.policy()
@@ -541,6 +544,14 @@ def run_agent(
         if web_enabled:
             catalog.update(web_tool_schemas(engagement))
             catalog.update(WEB_REPRO_TOOLS)
+        if phase != "all":
+            phase_tools = {
+                "matrix": {"web.matrix", "web.request", "web.crawl", "findings.list", "finish"},
+                "scan": {"web.nuclei", "web.zap", "web.request", "web.crawl", "findings.list", "finish"},
+                "verify": {"findings.web_test", "findings.web_verdict", "findings.list", "findings.defer", "finish"},
+            }[phase]
+            catalog = {name: schema for name, schema in catalog.items() if name in phase_tools or not name.startswith(("web.", "findings."))}
+            gaps.append(f"Phase {phase}: only this block runs in this 30-minute budget; findings stay pending for the verify phase.")
             gaps.append(
                 "Web tools accept only the engagement's declared origins, methods and request budget;"
                 + (
@@ -724,9 +735,9 @@ def run_agent(
                         if invalidate(findings, final_files, workspace.call("manifests")["files"]):
                             progress("findings", findings=findings)
                         pending = [item["id"] for item in findings if state(item) not in RESOLVED]
-                        if pending:
+                        if pending and phase == "all":
                             raise ValueError("Verify every finding before finishing. Create regression/control tests, run findings.test and findings.verdict; record actual blockers with findings.defer." + (" Web findings use findings.web_test and findings.web_verdict." if any(is_web_finding(item) for item in findings if item["id"] in pending) else ""))
-                        if not skip_local_reviews and missing_reviews(findings):
+                        if phase == "all" and not skip_local_reviews and missing_reviews(findings):
                             raise ValueError("Conclusive findings require Qwen's bound finding review and verified fixes also require its fix review. Call findings.verdict to obtain the mandatory review.")
                         changed = {path for path in seed.keys() | final_files.keys() if seed.get(path) != final_files.get(path)}
                         unfinished_repairs = [item["id"] for item in findings if state(item) == "reproduced" and any(hashlib.sha256(final_files.get(path, "").encode()).hexdigest() != digest for path, digest in item["verification"]["reproduction"]["source_hashes"].items() if path in item["verification"]["reproduction"]["source_paths"])]

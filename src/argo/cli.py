@@ -49,6 +49,7 @@ def main():
         help="Authorized engagement file; enables scoped web.request and web.crawl through its broker",
     )
     sub.add_argument("--max-steps", type=int, default=None, help="Explicit action cap (1-40); otherwise includes a bounded per-finding verification budget")
+    sub.add_argument("--phase", choices=["all", "matrix", "scan", "verify"], default="all", help="One engagement block inside the 30-minute budget: matrix, scan (one origin), verify, or all")
     sub.add_argument("--planner", choices=MODELS, help="Explicit local coordinator override; otherwise use the TUI-selected coding profile")
     commands.add_parser("mcp-tools").add_argument("--profile", type=Path)
     init = commands.add_parser("init")
@@ -107,6 +108,7 @@ def main():
                 "audit_only": args.audit,
                 "task_deadline": int(args.deadline * 3600) if args.deadline else None,
                 "intelligence_mode": args.intelligence or load_mode(args.state_dir.parent / "intelligence-settings.json"),
+                "phase": args.phase,
                 "on_progress": lambda event: print(json.dumps(event), file=sys.stderr, flush=True),
             }
             if args.planner:
