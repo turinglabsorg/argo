@@ -52,6 +52,7 @@ def lab(mode, tokens=TOKENS, redirect_to=None):
 
         def handle_any(self):
             path = urlsplit(self.path).path
+            variant = mode["value"] if isinstance(mode, dict) else mode
             if path.startswith("/api/files/"):
                 if redirect_to and path == "/api/files/redirect":
                     self.send_response(302)
@@ -59,7 +60,7 @@ def lab(mode, tokens=TOKENS, redirect_to=None):
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
-                if mode == "secure" and not self.role():
+                if variant == "secure" and not self.role():
                     return self.reply(401, {"error": "authentication required"})
                 return self.reply(200, b"private file content", "text/plain")
             if path.startswith("/api/accounts/"):
@@ -74,7 +75,7 @@ def lab(mode, tokens=TOKENS, redirect_to=None):
                 if not me:
                     return self.reply(401, {"error": "authentication required"})
                 record = {"id": uid, "username": users[uid], "role": "admin" if uid == 99 else "user"}
-                if mode == "vulnerable":
+                if variant == "vulnerable":
                     return self.reply(200, {**record, **EXTRA})
                 if me != users[uid] and me != "admin":
                     return self.reply(403, {"error": "forbidden"})
@@ -151,8 +152,8 @@ def hush_child(monkeypatch):
         )
         return process.returncode, process.stdout, process.stderr
 
-    monkeypatch.setattr("argo.webmatrix._hush_binary", lambda: "hush")
-    monkeypatch.setattr("argo.webmatrix.command", fake_hush)
+    monkeypatch.setattr("argo.webprobe.hush_binary", lambda: "hush")
+    monkeypatch.setattr("argo.webprobe.command", fake_hush)
     return calls, secrets
 
 

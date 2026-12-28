@@ -1,0 +1,359 @@
+"""Independent controller-executed verification of web findings.
+
+Web findings from the authorization matrix or active scanners are reproduced
+with three fresh probes recorded as bounded evidence: a positive control
+(allowed access works), a negative control (denial path works) and the
+regression asserting expected secure behavior. All probes exit through the
+engagement broker with the same role-bound Hush credentials as web.matrix.
+Qwen must approve a conclusive interpretation before the verdict is accepted,
+and the reproduction probes are locked so a fix is retested with the same
+requests. Findings keep separate confirmed, rejected and incomplete outcomes.
+"""
+
+import hashlib
+import json
+import time
+from urllib.parse import urlsplit
+
+import httpx
+from jsonschema import ValidationError
+
+import argo.finding_review as finding_review
+from argo.agent_models import QWEN, local_model_error, review_response
+from argo.context_budget import estimate_tokens
+from argo.evidence import clean, read_evidence
+from argo.finding_review import (
+    SCHEMA as REVIEW_SCHEMA,
+)
+from argo.finding_review import (
+    SHARED_CONTEXT,
+    approved_review,
+    reviewer_label,
+    reviewer_model,
+)
+from argo.finding_review import (
+    SYSTEM as REVIEW_SYSTEM,
+)
+from argo.finding_validation import ROLES, TEXT, contract, state
+from argo.model_activity import review_text
+from argo.review_payload import review_payload
+from argo.scope import ScopeError, check_authorization, check_path, origin
+from argo.webagent import clean_url
+from argo.webprobe import fetch, is_web_finding, json_fields, status_class
+
+PROBE = {
+    "type": "object",
+    "properties": {
+        "role": {"type": "string", "minLength": 1, "maxLength": 32},
+        "method": {"enum": ["GET", "HEAD", "OPTIONS"]},
+        "url": {"type": "string", "minLength": 8, "maxLength": 2048},
+        "expect": {"enum": ["allowed", "denied"]},
+        "forbidden_fields": {
+            "type": "array", "items": {"type": "string", "pattern": "^[a-z_][a-z0-9_]{0,63}$"},
+            "maxItems": 10, "uniqueItems": True,
+        },
+    },
+    "required": ["role", "method", "url", "expect"],
+    "additionalProperties": False,
+}
+IDENTITY = {"type": "string", "pattern": "^[a-f0-9]{16}$"}
+EVIDENCE = {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+
+TOOLS = {
+    "findings.web_test": contract({
+        "finding_id": IDENTITY,
+        "hypothesis": TEXT,
+        "expected_secure_behavior": TEXT,
+        "probes": {
+            "type": "object",
+            "properties": {role: PROBE for role in ROLES},
+            "required": list(ROLES), "additionalProperties": False,
+        },
+    }),
+    "findings.web_verdict": contract({
+        "finding_id": IDENTITY,
+        "test_evidence_id": EVIDENCE,
+        "interpretation": {"enum": ["reproduced", "refuted", "fixed", "inconclusive"]},
+        "explanation": TEXT,
+    }),
+}
+
+GUIDANCE = """
+Web findings (authorization matrix, Nuclei, ZAP or recorded web observations) are verified with fresh
+controller-executed probes, not source tests. Call findings.web_test with the finding_id, hypothesis,
+expected_secure_behavior and exactly three separate probes: positive_control (allowed access works, for
+example the owner reading their own object), negative_control (denial works, for example an anonymous or
+missing-object request refused) and regression (asserts EXPECTED secure behavior for the suspect access,
+such as the other role being denied or the response omitting forbidden fields). Each probe names role
+("anonymous" or a role bound to a Hush credential for that origin), method, url, expect (allowed|denied)
+and optional forbidden_fields for allowed probes. Probes leave through the engagement broker, consume its
+request budget and are recorded as evidence; never include secrets or credentials in a URL.
+Inspect the observed statuses and fields, then call findings.web_verdict with the exact latest
+test evidence ID and the interpretation the probes support: reproduced (controls passed, regression
+failed), refuted (controls and regression passed), fixed (the original reproduction probes, unchanged,
+now all pass) or inconclusive. Conclusive verdicts require bound Qwen approval, exactly like source
+findings. Original reproduction probes are locked for retesting a fix. Defer only for an observed
+blocker with evidence. Pending web findings block finish; resolve each one.
+"""
+
+
+def _canonical(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _probe_text(role, probe):
+    fields = probe.get("forbidden_fields") or []
+    return (
+        f"{probe['method']} {probe['url']} as {probe['role']} expect {probe['expect']}"
+        + (f" without {','.join(fields)}" if fields else "")
+    )
+
+
+def _validate_probe(engagement, role, probe):
+    if not isinstance(probe, dict):
+        raise ValueError("Probe " + role + " must be an object")
+    target = clean_url(probe.get("url"))
+    method = probe.get("method")
+    if method not in {"GET", "HEAD", "OPTIONS"} or method not in engagement.scope.http_methods:
+        raise ValueError("Probe " + role + " method is not permitted by the engagement")
+    parsed = urlsplit(target)
+    endpoint = origin(f"{parsed.scheme}://{parsed.netloc}")
+    if endpoint not in engagement.scope.web_origins:
+        raise ValueError("Probe " + role + " origin is outside the authorized scope")
+    check_path(parsed.path or "/", engagement.scope.excluded_path_prefixes)
+    if probe.get("role") == "anonymous":
+        credential = None
+    else:
+        credential = next(
+            (item for item in engagement.credential_refs
+             if item.role == probe["role"] and item.origin == endpoint),
+            None,
+        )
+        if credential is None:
+            raise ValueError("Probe " + role + " role has no credential bound to its origin")
+    expect = probe.get("expect")
+    if expect not in {"allowed", "denied"}:
+        raise ValueError("Probe " + role + " expectation must be allowed or denied")
+    fields = probe.get("forbidden_fields") or []
+    if expect == "denied" and fields:
+        raise ValueError("Probe " + role + " cannot forbid fields on a denied expectation")
+    normalized = {
+        "role": probe["role"], "method": method, "url": target, "expect": expect,
+        "forbidden_fields": sorted(set(fields)),
+    }
+    return normalized
+
+
+def _outcome(probe, response):
+    if response is None:
+        return "error"
+    observed = status_class(response["status"])
+    if probe["expect"] == "allowed":
+        if observed == "allowed":
+            if probe["forbidden_fields"]:
+                present = json_fields(response["body"], response["body_truncated"])
+                leaked = [name for name in probe["forbidden_fields"] if present is not None and name in present]
+                return "assertion_failed" if leaked else "passed"
+            return "passed"
+        return "assertion_failed" if observed == "denied" else "error"
+    return "passed" if observed == "denied" else ("assertion_failed" if observed == "allowed" else "error")
+
+
+def run_web_probes(session, item, arguments):
+    engagement = session.engagement
+    store = session.store
+    check = session.check
+    check_authorization(engagement)
+    if not engagement.actions.web_validate:
+        raise ScopeError("Active web validation is not enabled by the engagement")
+    if not is_web_finding(item):
+        raise ValueError("findings.web_test applies only to web findings")
+    probes = {}
+    for role in ROLES:
+        probes[role] = _validate_probe(engagement, role, arguments["probes"][role])
+    session.broker.deadline = time.monotonic() + engagement.limits.max_tool_seconds
+    cases = {}
+    for role in ROLES:
+        probe = probes[role]
+        check()
+        error, response, evidence_id = None, None, None
+        try:
+            response, _ = fetch(session, probe["role"], probe["method"], probe["url"])
+        except (ScopeError, OSError, ValueError) as exc:
+            error = str(exc)[:300]
+        status = response["status"] if response else None
+        leaked = []
+        if response and probe["expect"] == "allowed" and probe["forbidden_fields"]:
+            present = json_fields(response["body"], response["body_truncated"])
+            leaked = [name for name in probe["forbidden_fields"] if present is not None and name in present]
+        observation = {
+            "finding_id": item["id"], "case": role, "probe": probe, "status": status,
+            "observed": status_class(status) if status is not None else None,
+            "error": error, "fields": leaked,
+        }
+        if response:
+            observation.update(
+                body_sha256=response["body_sha256"], body_bytes=response["body_bytes"],
+                body_excerpt=response["body"][:1024], peer_ip=response["peer_ip"],
+            )
+        evidence_id = store.add("web_probe", observation)
+        outcome = _outcome(probe, response) if error is None else "error"
+        cases[role] = {
+            "outcome": outcome, "status": status, "fields": leaked,
+            "evidence_id": evidence_id, "probe": probe, "error": error,
+        }
+    texts = {role: _probe_text(role, probes[role]) for role in ROLES}
+    hashes = {role: _canonical(probes[role]) for role in ROLES}
+    baseline = (item.get("verification") or {}).get("reproduction")
+    if baseline and (hashes != baseline.get("test_hashes") or texts != baseline.get("tests")):
+        raise ValueError("Retest the original reproduction with unchanged probes")
+    return {
+        "finding_id": item["id"],
+        "hypothesis": arguments["hypothesis"],
+        "expected_secure_behavior": arguments["expected_secure_behavior"],
+        "probes": probes,
+        "tests": texts,
+        "test_hashes": hashes,
+        "probe_sha256": _canonical(probes),
+        "cases": cases,
+        "budget_used": session.broker.requests,
+        "scope": "Controller-executed probes through the engagement broker; the target may change between runs and deployment is not attested.",
+        "next_step": "Inspect the probe outcomes, then call findings.web_verdict with the exact test evidence ID.",
+    }
+
+
+def web_verdict(item, arguments, result):
+    verification = item.get("verification") or {}
+    if verification.get("test_evidence_id") != arguments["test_evidence_id"] or state(item) == "stale":
+        raise ValueError("Use this finding's latest unchanged findings.web_test evidence")
+    if result.get("finding_id") != item["id"]:
+        raise ValueError("Probe evidence belongs to a different finding")
+    interpretation = arguments["interpretation"]
+    baseline = verification.get("reproduction")
+    if interpretation == "refuted" and baseline:
+        raise ValueError("A reproduced web finding must be retested as fixed or remain reproduced/inconclusive; it cannot be relabeled refuted")
+    if interpretation == "fixed":
+        if not baseline or set(baseline.get("tests", {})) != set(ROLES):
+            raise ValueError("A verified web fix requires an earlier reproduced finding with all three probe roles")
+        if result["test_hashes"] != baseline["test_hashes"] or result["tests"] != baseline["tests"]:
+            raise ValueError("A verified web fix requires the unchanged original reproduction probes")
+    cases = result["cases"]
+    if interpretation != "inconclusive":
+        if any(cases[role].get("outcome") != "passed" for role in ROLES[:2]):
+            raise ValueError("Conclusive interpretation requires both passing controls")
+        expected = "assertion_failed" if interpretation == "reproduced" else "passed"
+        if cases["regression"].get("outcome") != expected:
+            raise ValueError("Interpretation contradicts the observed regression probe outcome")
+    return {**arguments, "state": interpretation, "note": "Model interpretation of controller-executed web probes; independent confirmation and deployment applicability remain separate."}
+
+
+def apply_web_result(item, tool, result, evidence_id):
+    old = item.get("verification") or {}
+    linked = list(dict.fromkeys([*old.get("evidence_ids", []), evidence_id]))
+    if tool == "findings.web_test":
+        item["verification"] = {
+            **old,
+            "state": "tested", "test_evidence_id": evidence_id, "evidence_ids": linked,
+            "source_hashes": {}, "test_hashes": result["test_hashes"], "source_paths": [],
+            "tests": result.get("tests", {}), "support_hashes": {},
+            "explanation": "Web probes executed. Inspect controls and regression before recording a verdict.",
+        }
+    elif tool == "findings.web_verdict":
+        if result["state"] == "reproduced" and not old.get("reproduction"):
+            old["reproduction"] = {
+                "test_evidence_id": old.get("test_evidence_id"),
+                "verdict_evidence_id": evidence_id,
+                "source_hashes": {}, "test_hashes": old.get("test_hashes", {}),
+                "source_paths": [], "tests": old.get("tests", {}),
+            }
+        old.update(state=result["state"], explanation=result["explanation"], evidence_ids=linked)
+        item["verification"] = old
+        if result["state"] in {"reproduced", "fixed"}:
+            item["status"] = "confirmed"
+        elif result["state"] == "refuted":
+            item["status"] = "rejected"
+    item["evidence_ids"] = list(dict.fromkeys([*item.get("evidence_ids", []), *item["verification"].get("evidence_ids", [])]))
+
+
+def web_verdict_guidance(item, result, require_review=True):
+    verification = item.get("verification") or {}
+    guidance = {
+        "finding_id": item["id"], "state": state(item),
+        "latest_test_evidence_id": verification.get("test_evidence_id"),
+        "allowed_interpretations": [],
+        "next_step": "Run findings.web_test for this finding with three separate probes; do not invent or borrow an evidence ID.",
+    }
+    if result is None:
+        return guidance
+    guidance["outcomes"] = {role: result["cases"][role]["outcome"] for role in ROLES}
+    guidance["probe_arguments"] = {key: result[key] for key in ("finding_id", "hypothesis", "expected_secure_behavior", "probes")}
+    for interpretation in ("reproduced", "refuted", "fixed", "inconclusive"):
+        try:
+            web_verdict(item, {"finding_id": item["id"], "test_evidence_id": verification.get("test_evidence_id"), "interpretation": interpretation, "explanation": "Controller eligibility check"}, result)
+        except ValueError:
+            continue
+        guidance["allowed_interpretations"].append(interpretation)
+    if guidance["allowed_interpretations"] == ["inconclusive"]:
+        guidance["next_step"] = "Inspect the failing probe diagnostics, repair the actual probe/credential/environment issue and rerun findings.web_test, or record inconclusive with the latest evidence ID."
+    elif guidance["allowed_interpretations"]:
+        guidance["next_step"] = "Inspect the probe outcomes, then use the exact latest_test_evidence_id with an eligible interpretation. Eligibility is not proof." + (" Conclusive verdicts still require bound Qwen approval." if require_review else " Local reviews were disabled by the operator; runtime gates still apply.")
+    return guidance
+
+
+def ensure_web_review(item, arguments, result, evidence_path, record_result, check, on_progress):
+    context = {
+        "finding": {key: item[key] for key in ("id", "asset", "title", "explanation", "remediation")},
+        "proposed_verdict": arguments["interpretation"],
+        "explanation": arguments["explanation"],
+        "test_evidence_id": arguments["test_evidence_id"],
+        "runtime": result,
+        "mode": "web_probes",
+    }
+    if arguments["interpretation"] == "fixed":
+        baseline = item["verification"]["reproduction"]
+        original = approved_review(item, "reproduced", baseline["test_evidence_id"])
+        if not original:
+            raise ValueError("The original reproduction has no approved Qwen finding review")
+        before = read_evidence(evidence_path, baseline["test_evidence_id"])["data"]["result"]
+        context["before"] = {
+            "finding": context["finding"], "proposed_verdict": "reproduced",
+            "runtime": before, "test_evidence_id": baseline["test_evidence_id"],
+        }
+    context = clean(context)
+    fingerprint = hashlib.sha256(json.dumps(context, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    metadata = {
+        "finding_id": item["id"], "phase": "fix" if arguments["interpretation"] == "fixed" else "finding",
+        "proposed_verdict": arguments["interpretation"],
+        "test_evidence_id": arguments["test_evidence_id"], "context_sha256": fingerprint,
+    }
+    cached = approved_review(item, arguments["interpretation"])
+    if cached and cached["context_sha256"] == fingerprint:
+        read_evidence(evidence_path, cached["evidence_id"])
+        return cached["evidence_id"]
+    on_progress(status=reviewer_label() + " · " + metadata["phase"] + " review", text=item["title"], provisional=True)
+    payload, encoding = review_payload(context)
+    instructions = REVIEW_SYSTEM + ("\n" + SHARED_CONTEXT if encoding != "json" else "")
+    instructions += "\nReturn ONLY a JSON object matching this exact schema; do not infer the field names:\n" + json.dumps(REVIEW_SCHEMA)
+    messages = [{"role": "system", "content": instructions}, {"role": "user", "content": payload}]
+    try:
+        answer = {"model": reviewer_model(), "status": "complete", **review_response(
+            QWEN, messages, REVIEW_SCHEMA, check,
+            on_text=lambda text: on_progress(text=text, provisional=True),
+            on_reasoning=lambda text: on_progress(reasoning=text),
+            on_status=lambda text: on_progress(status=text),
+            profile=finding_review.REVIEWER,
+        )}
+    except (httpx.HTTPError, OSError, RuntimeError, ValueError, ValidationError) as exc:
+        message = str(exc) if type(exc) is ValueError else local_model_error(exc)
+        answer = {"model": reviewer_model(), "status": "failed", "decision": "insufficient_context", "summary": message, "error": message}
+    check()
+    answer.update(
+        finding_review=metadata, review_context=context,
+        review_input={"encoding": encoding, "sha256": hashlib.sha256(payload.encode()).hexdigest(), "estimated_input_tokens": estimate_tokens(messages)},
+    )
+    identity = record_result(answer)
+    on_progress(text=review_text(answer), provisional=False, error=answer["status"] == "failed")
+    if answer["status"] != "complete" or answer["decision"] != "agree":
+        concerns = " ".join(answer.get("remaining_concerns", []))
+        raise ValueError("Qwen " + metadata["phase"] + " review did not approve (evidence " + identity + "): " + answer["summary"] + " " + concerns)
+    return identity
