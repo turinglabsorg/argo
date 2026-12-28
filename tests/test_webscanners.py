@@ -23,6 +23,8 @@ from argo.scope import ScopeError, authorize
 from argo.webagent import WebSession
 from argo.webproxy import BrokerProxy
 from argo.webscanners import (
+    TEMPLATE_MANIFEST,
+    TEMPLATES,
     deduplicate,
     normalize_nuclei,
     normalize_zap,
@@ -315,6 +317,28 @@ def test_template_manifest_detects_change_and_extra_file(tmp_path):
     manifest.write_text(json.dumps(data))
     with pytest.raises(ValueError, match="changed"):
         verify_templates(manifest, directory)
+
+
+def test_curated_template_subset_stays_within_engagement_budget():
+    verified = verify_templates()
+    assert 450 <= verified["count"] <= 550
+    manifest = json.loads(TEMPLATE_MANIFEST.read_text())
+    paths = [entry["path"] for entry in manifest["templates"]["files"]]
+    assert len(paths) == verified["count"] == manifest["templates"]["count"]
+    forbidden = ("http/technologies/", "http/misconfiguration/installer/", "http/exposures/tokens/")
+    assert not any(path.startswith(forbidden) for path in paths)
+    info = [
+        path for path in paths
+        if any(line.strip() == "severity: info" for line in (TEMPLATES / path).read_text().splitlines())
+    ]
+    allowed = (
+        "http/exposures/configs/",
+        "http/exposures/files/",
+        "http/exposures/logs/",
+        "http/exposures/apis/",
+        "http/exposures/backups/",
+    )
+    assert info and all(path.startswith(allowed) for path in info)
 
 
 def test_scanner_normalizes_outputs():
