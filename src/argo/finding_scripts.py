@@ -123,6 +123,18 @@ def header_failures(probe, headers):
     return failures
 
 
+def body_failures(probe, body):
+    body = (body or "")[:8192]
+    failures = []
+    for text in probe.get("required_body_contains", ()):
+        if text not in body:
+            failures.append("missing:" + text)
+    for text in probe.get("forbidden_body_contains", ()):
+        if text in body:
+            failures.append("present:" + text)
+    return failures
+
+
 def outcome(probe, status, headers, body):
     if status is None:
         return "error"
@@ -135,6 +147,8 @@ def outcome(probe, status, headers, body):
                 if leaked:
                     return "assertion_failed"
             if header_failures(probe, headers):
+                return "assertion_failed"
+            if body_failures(probe, body):
                 return "assertion_failed"
             return "passed"
         return "assertion_failed" if observed == "denied" else "error"
@@ -149,8 +163,9 @@ def main():
         results[role] = {
             "probe": probe, "status": status, "outcome": outcome(probe, status, headers, body),
             "header_failures": header_failures(probe, headers),
+            "body_failures": body_failures(probe, body),
         }
-        detail = (" " + ",".join(results[role]["header_failures"])) if results[role]["header_failures"] else ""
+        detail = (" " + ",".join(results[role]["header_failures"] + results[role]["body_failures"])) if (results[role]["header_failures"] or results[role]["body_failures"]) else ""
         print(f"{role}: {probe['method']} {probe['url']} as {probe['role']} expect {probe['expect']} -> {status} ({results[role]['outcome']}{detail})")
     controls_ok = all(results[role]["outcome"] == "passed" for role in ("positive_control", "negative_control"))
     if not controls_ok:
