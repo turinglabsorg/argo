@@ -387,8 +387,8 @@ def _docker_arguments(docker_bin, tool, image, container, network_name, timeout_
         ]
         if ca_directory:
             script = (
-                "keytool -importcert -noprompt -alias argo-ca -file /ca/ca.pem "
-                f"-keystore /tmp/argo-truststore.p12 -storetype PKCS12 -storepass {TRUSTSTORE_PASSWORD} >/dev/null 2>&1 && "
+                '"$JAVA_HOME/bin/keytool" -importcert -noprompt -alias argo-ca -file /ca/ca.pem '
+                f"-keystore /tmp/argo-truststore.p12 -storetype PKCS12 -storepass {TRUSTSTORE_PASSWORD} && "
                 f"exec timeout {int(timeout_seconds)} "
                 + " ".join(shlex.quote(argument) for argument in zap_arguments)
             )
@@ -664,7 +664,17 @@ def scan_web(tool, session, url, docker="docker", templates=None, template_manif
                         findings = deduplicate(normalize_zap(report))
                         status = "completed"
                     except (OSError, ValueError) as exc:
-                        gaps.append(f"{tool}: invalid scanner report ({redact(str(exc))[:200]})")
+                        detail = _reason(stderr or stdout)
+                        try:
+                            log_tail = _reason((Path(output_directory) / "zap.out").read_bytes()[-2000:])
+                            if log_tail:
+                                detail = (detail + " " + log_tail).strip()
+                        except OSError:
+                            pass
+                        gaps.append(
+                            f"{tool}: invalid scanner report ({redact(str(exc))[:200]})"
+                            + (f"; {detail}" if detail else "")
+                        )
                         status = "failed"
             if denied:
                 first = proxy.denied[0]["reason"] if proxy.denied else ""
