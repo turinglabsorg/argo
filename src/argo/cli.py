@@ -10,11 +10,11 @@ from argo.agent import import_sources, restore, run_agent
 from argo.agent_findings import carried_findings
 from argo.agent_models import MODELS
 from argo.config import ConfigError, apply, resolve
-from argo.providers import SETTINGS, load_settings, save_local_endpoint, save_reviewer
 from argo.contracts import Actions, Engagement, Scope
 from argo.controller import run
 from argo.evidence import read_state, redact, verify
 from argo.mcp import MCPClient, default_profile, load_profile
+from argo.providers import SETTINGS, load_settings, save_local_endpoint, save_reviewer
 from argo.scope import ScopeError, authorize, digest, load, normalize, save
 from argo.services import CYBER_MODELS, DEFAULT_STATE, demo, doctor, run_path
 from argo.tui import ArgoApp

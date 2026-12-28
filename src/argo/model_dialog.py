@@ -3,7 +3,16 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Collapsible, Input, Label, Select, Static
 
-from argo.providers import CodingProfile, generate, list_models, load_settings, model_limits, save_profile
+from argo.providers import (
+    CodingProfile,
+    generate,
+    list_models,
+    load_settings,
+    model_limits,
+    save_local_endpoint,
+    save_profile,
+    save_reviewer,
+)
 
 PRESETS = {"ollama": "http://127.0.0.1:11434", "openai": "https://api.openai.com/v1", "anthropic": "https://api.anthropic.com/v1"}
 
