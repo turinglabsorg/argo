@@ -65,6 +65,43 @@ def worker_image():
     return value
 
 
+def local_run_directory(root: Path, label) -> tuple[Path, str, Path]:
+    """A local run folder under an untracked .argo tree: .argo/<project>/<run>/.
+
+    The whole tree is ignored through its own .gitignore, because run workspaces,
+    reports and verification scripts belong to the host where Argo executes and must
+    never be pushed. Returns the state root, the run ID and the workspace directory.
+    """
+    root = Path(root).expanduser()
+    if root.is_symlink():
+        raise ValueError("The .argo directory cannot be a symlink")
+    if root.exists() and not root.is_dir():
+        raise ValueError("The .argo path must be a directory")
+    root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    root.chmod(0o700)
+    ignore = root / ".gitignore"
+    if ignore.is_symlink():
+        raise ValueError(".argo/.gitignore cannot be a symlink")
+    if not ignore.exists():
+        descriptor = os.open(ignore, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(descriptor, "w") as stream:
+            stream.write("*\n")
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", str(label or "run")).strip(".-") or "run"
+    if slug in {".", ".."}:
+        slug = "run"
+    project = root / slug
+    if project.is_symlink():
+        raise ValueError("The project run directory cannot be a symlink")
+    project.mkdir(mode=0o700, exist_ok=True)
+    project.chmod(0o700)
+    run_id = uuid.uuid4().hex
+    run_dir = project / run_id
+    workspace = run_dir / "workspace"
+    workspace.mkdir(parents=True, mode=0o700)
+    workspace.chmod(0o700)
+    return project, run_id, workspace
+
+
 def requirements_digest(path):
     """Reject what would move the install off PyPI or run project code during the build."""
     text = Path(path).read_text()

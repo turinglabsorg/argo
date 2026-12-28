@@ -146,7 +146,7 @@ CLI equivalents:
     argo agent 'Create a URL parser with pytest tests' --isolated
     argo agent 'Add regression tests' --continue RUN_ID
 
-The default is the current directory. --isolated, --import and --continue use disposable workspaces instead. A saved snapshot cannot overwrite a mounted project. Home and filesystem root are rejected as project mounts.
+The default is the current directory. --isolated, and an engagement without --project, run in a local untracked workspace at .argo/<project>/<run>/: its own .gitignore ignores the whole tree, so reports, verification scripts and workspace files stay on the executing machine and are never pushed. --import and --continue keep disposable workspaces. A saved snapshot cannot overwrite a mounted project. Home and filesystem root are rejected as project mounts.
 
 Python implementation changes require passing pytest before completion. Dedicated finding regressions can intentionally fail while demonstrating a defect; they are tracked separately from implementation fixes. Other text files can be edited, with missing runtime verification explicitly recorded. Python 3.12, pytest, Bandit and Node.js 22 are installed. The `node.tests` tool runs tests/argo-security/*.test.cjs against already available project dependencies. Network package installation is unavailable; targeted controls do not establish full project test coverage. See [runtime contracts and limits](docs/isolated-agent.md).
 

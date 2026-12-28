@@ -61,10 +61,14 @@ def write_private(path: Path, content: str):
 
 
 class EvidenceStore:
-    def __init__(self, root: Path, engagement_id: str, scope_digest: str, limit_mib: int):
+    def __init__(self, root: Path, engagement_id: str, scope_digest: str, limit_mib: int, run_id=None):
+        if run_id is not None and (not isinstance(run_id, str) or not re.fullmatch(r"[a-f0-9]{32}", run_id)):
+            raise ValueError("Invalid run ID")
         private_dir(root)
-        self.run_id = uuid.uuid4().hex
+        self.run_id = run_id if run_id is not None else uuid.uuid4().hex
         self.path = root / self.run_id
+        if (self.path / "state.sqlite").exists():
+            raise ValueError("Run directory already contains a run")
         private_dir(self.path)
         private_dir(self.path / "evidence")
         self.limit = limit_mib * 1024 * 1024

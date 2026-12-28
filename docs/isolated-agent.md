@@ -1,6 +1,6 @@
 # Containerized agent runtime
 
-Version 0.3 defaults to direct project editing. The TUI and CLI mount their launch directory read/write at /workspace. The operator can select another directory with /workspace or --project, or use /isolated, --isolated, --import or --continue for disposable mode. Generated code executes inside Docker; the trusted controller communicates with Docker, model endpoints and the separate MCP broker.
+Version 0.3 defaults to direct project editing. The TUI and CLI mount their launch directory read/write at /workspace. The operator can select another directory with /workspace or --project. CLI --isolated, and engagement runs without --project, work in a local untracked directory under .argo/<project>/<run>/ (the tree carries its own .gitignore and is never pushed). /isolated, --import and --continue use disposable mode. Generated code executes inside Docker; the trusted controller communicates with Docker, model endpoints and the separate MCP broker.
 
 ## Model selection
 

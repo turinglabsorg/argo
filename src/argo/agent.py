@@ -384,7 +384,7 @@ def run_agent(
     task, state_root, seed=None, profile=None, use_mcp=True, cancelled=lambda: False,
     on_progress=lambda _: None, max_steps=None, planner=CODER, validation=None, required_reviews=(),
     coding=None, project=None, intelligence_mode="offline", test_database="off", skip_local_reviews=False,
-    audit_only=False, config=None, task_deadline=None, engagement=None,
+    audit_only=False, config=None, task_deadline=None, engagement=None, run_id=None,
 ):
     if not isinstance(task, str) or not task.strip() or len(task) > 8000:
         raise ValueError("Provide a task of 1–8000 characters")
@@ -433,7 +433,7 @@ def run_agent(
     policy["inference"] = config.policy()
     if skip_local_reviews:
         policy["finding_reviews"] = {"model": None, "required_phases": [], "status": "skipped_by_operator"}
-    store = EvidenceStore(state_root, "isolated-agent", hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest(), 32)
+    store = EvidenceStore(state_root, "isolated-agent", hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest(), 32, run_id=run_id)
     live = LiveProgress(store.path, store.run_id)
     started = time.monotonic()
     ceiling = task_deadline if task_deadline is not None else DEFAULT_TASK_DEADLINE
