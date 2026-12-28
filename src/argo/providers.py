@@ -160,10 +160,7 @@ def load_settings(path=SETTINGS):
     return ModelSettings.model_validate_json(path.read_text())
 
 
-def save_profile(profile, path=SETTINGS):
-    settings = load_settings(path)
-    profiles = [item for item in settings.profiles if item.name != profile.name] + [profile]
-    settings = settings.model_copy(update={"active": profile.name, "profiles": profiles})
+def _write_settings(settings, path):
     settings = ModelSettings.model_validate(settings.model_dump())
     private_dir(path.parent)
     descriptor, name = tempfile.mkstemp(prefix=".models-", dir=path.parent)
@@ -174,6 +171,33 @@ def save_profile(profile, path=SETTINGS):
     finally:
         Path(name).unlink(missing_ok=True)
     return settings
+
+
+def save_profile(profile, path=SETTINGS):
+    settings = load_settings(path)
+    profiles = [item for item in settings.profiles if item.name != profile.name] + [profile]
+    return _write_settings(settings.model_copy(update={"active": profile.name, "profiles": profiles}), path)
+
+
+def save_reviewer(role, profile_name, path=SETTINGS):
+    """Point a reviewer role (qwen/foundation/vulnllm) at an existing profile.
+
+    The profile may use any protocol (Ollama, OpenAI- or Anthropic-compatible),
+    so the finding review can run on an operator-selected inference endpoint
+    instead of the local Ollama default. No profile is created or made active.
+    """
+    if role not in {"qwen", "foundation", "vulnllm"}:
+        raise ValueError("Reviewer role must be qwen, foundation or vulnllm")
+    settings = load_settings(path)
+    if profile_name not in {item.name for item in settings.profiles}:
+        raise ValueError("Reviewer profiles must name an existing profile: " + profile_name)
+    return _write_settings(settings.model_copy(update={"reviewers": {**settings.reviewers, role: profile_name}}), path)
+
+
+def save_local_endpoint(url, path=SETTINGS):
+    """Set the specialist (local) inference endpoint used when no reviewer profile is selected."""
+    settings = load_settings(path)
+    return _write_settings(settings.model_copy(update={"local_endpoint": check_endpoint(url)}), path)
 
 
 def parse_json(content, schema):
