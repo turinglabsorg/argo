@@ -367,3 +367,67 @@ def test_probe_header_assertions_must_be_recorded_headers(tmp_path, broker_hush)
             with pytest.raises(ValueError, match=message):
                 run_web_probes(session, item, probes(overrides))
     store.close()
+
+
+def test_body_assertion_probes_decide_a_body_finding(tmp_path, broker_hush):
+    from argo.lab import lab_server
+
+    with lab_server() as endpoint_url:
+        engagement = matrix_engagement(endpoint_url)
+        store = EvidenceStore(tmp_path / "body", engagement.id, "a" * 64, 10)
+        session = WebSession(engagement, store)
+        item = {
+            "id": "1" * 32, "rule": "zap.90003", "asset": endpoint_url + "/",
+            "title": "Sub Resource Integrity Attribute Missing", "severity": "medium",
+            "status": "suspected", "verification": {},
+        }
+        arguments = {
+            "finding_id": item["id"], "hypothesis": "HTML script tags carry no integrity attribute",
+            "expected_secure_behavior": "script tags carry integrity attributes",
+            "probes": {
+                "positive_control": {
+                    "role": "anonymous", "method": "GET", "url": endpoint_url + "/", "expect": "allowed",
+                    "required_body_contains": ["Argo isolated fixture"],
+                },
+                "negative_control": {"role": "anonymous", "method": "GET", "url": endpoint_url + "/missing", "expect": "denied"},
+                "regression": {
+                    "role": "anonymous", "method": "GET", "url": endpoint_url + "/", "expect": "allowed",
+                    "forbidden_body_contains": ["Argo isolated fixture"],
+                },
+            },
+        }
+        result = run_web_probes(session, item, arguments)
+        store.close()
+    assert result["cases"]["positive_control"]["outcome"] == "passed"
+    assert result["cases"]["negative_control"]["outcome"] == "passed"
+    assert result["cases"]["regression"]["outcome"] == "assertion_failed"
+    assert result["probes"]["regression"]["forbidden_body_contains"] == ["Argo isolated fixture"]
+
+
+def test_probe_body_assertions_are_bounded_text(tmp_path, broker_hush):
+    endpoint_url = "http://127.0.0.1:9"
+    engagement = matrix_engagement(endpoint_url)
+    store = EvidenceStore(tmp_path / "body", engagement.id, "a" * 64, 5)
+    session = WebSession(engagement, store)
+    item = {"id": "2" * 32, "rule": "zap.90003", "asset": endpoint_url + "/", "title": "Body finding",
+            "severity": "medium", "status": "suspected", "verification": {}}
+
+    def arguments(overrides, target="regression"):
+        base = {
+            "positive_control": {"role": "anonymous", "method": "GET", "url": endpoint_url + "/", "expect": "allowed"},
+            "negative_control": {"role": "anonymous", "method": "GET", "url": endpoint_url + "/missing", "expect": "denied"},
+            "regression": {"role": "anonymous", "method": "GET", "url": endpoint_url + "/", "expect": "allowed"},
+        }
+        base[target].update(overrides)
+        return {"finding_id": item["id"], "hypothesis": "h", "expected_secure_behavior": "e", "probes": base}
+
+    for overrides, message in (
+        ({"required_body_contains": ["x" * 129]}, "1 to 128 characters"),
+        ({"forbidden_body_contains": ["   "]}, "1 to 128 characters"),
+        ({"required_body_contains": ["integrity="], "forbidden_body_contains": ["integrity="]}, "both requires and forbids"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            run_web_probes(session, item, arguments(overrides))
+    with pytest.raises(ValueError, match="cannot assert body text"):
+        run_web_probes(session, item, arguments({"required_body_contains": ["integrity="]}, target="negative_control"))
+    store.close()
