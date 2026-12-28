@@ -137,7 +137,8 @@ def test_required_review_budget_covers_source_reading_before_inference(tmp_path,
         monkeypatch.setattr('argo.inference.ENDPOINT', local.base_url)
         result = run_agent('Audit source after a long initial inventory', tmp_path, seed={'app.py': 'value = 1'},
                            coding=coding, use_mcp=False, required_reviews=required, max_steps=4, on_progress=progress,
-                           intelligence_mode=mode, task_deadline=14400, config=local_inference(local.base_url))
+                           intelligence_mode=mode, task_deadline=14400 if accepted else None,
+                           config=local_inference(local.base_url))
     assert result['status'] == ('complete' if accepted else 'failed')
     if not accepted:
         assert result['summary'] == 'Agent task deadline exceeded'
