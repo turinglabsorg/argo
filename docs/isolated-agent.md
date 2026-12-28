@@ -59,10 +59,20 @@ For OpenRouter profiles using JSON output modes, coordination generation sets `p
 | bandit.scan | Recursive Bandit scan |
 | security.review | One local reviewer: foundation, vulnllm or qwen; optional 1–3 known candidate IDs |
 | security.review_all | All three reviewers concurrently on the selected paths and advisory context |
+| web.request | One HTTP GET/HEAD/OPTIONS to an authorized origin through the engagement broker |
+| web.crawl | Same-origin link crawl through the broker, bounded to depth 2 and 10 pages |
 | mcp.TOOL | Remote tool intersected with operator policy |
 | finish | Saves the result and code diff |
 
 Python implementation changes require passing pytest against unchanged file contents. Dedicated finding regressions can intentionally fail while demonstrating a defect, as described below. Non-Python text edits can complete with a recorded lack of runtime verification. Python 3.12, standard library, pytest, Bandit and a digest-pinned Node.js 22 binary are installed. Node tests use already available project dependencies; npm and network installation are unavailable. Targeted Node controls do not run the full project suite. `node.tests` runs those files serially with `--test-concurrency=1` and a suite deadline of min(300, 50 seconds per file); a reached limit returns exit 124 with partial TAP and keeps the worker. `project.tests(runner="vitest")` runs the installed `node_modules/vitest/vitest.mjs` with the project's existing configuration, one worker, no file parallelism and a private JSON report. It accepts no arbitrary command or flags. Success requires a nonempty suite with every test passing, no pending tests, exit zero and unchanged exported source/manifests. Once attempted during an edit, a failed, empty, skipped or outdated project suite blocks completion until a successful rerun. Other languages still record missing runtime coverage. Generated tests are not independent security proof.
+
+## Scoped web tools
+
+`web.request` and `web.crawl` exist only when `run_agent` receives an `Engagement` whose actions enable `web_observe` or `web_validate`. The controller checks the engagement authorization before the run starts; a draft, expired or modified engagement refuses to start instead of running without web tools. The CLI selects it with `argo agent 'TASK' --engagement ENGAGEMENT.json`; the TUI passes the case loaded with `/open` once authorized.
+
+Every request leaves through `HTTPBroker`, the same adapter the legacy engagement validation uses. It accepts only the exact declared origins, refuses excluded route prefixes, permits only the engagement's read-only methods (GET, HEAD, OPTIONS), rejects credentials and fragments in URLs, resolves the hostname for each request, refuses link-local, multicast, unspecified, reserved and unscoped private addresses (metadata endpoints included), never contacts host management ports 22, 2375, 2376 and 11434, and connects only to the validated address, verifying the connected peer. Redirects stay inside the same checks, are limited to three hops and consume the request budget; transport errors and HTTP 502/503/504 are retried at most twice and also consume it. Requests are rate-limited per target and capped by `limits.max_total_target_requests`. Responses over 64 KiB are refused; logged headers are an allowlist without cookies or authorization; model-visible bodies are truncated to 8 KiB and remain untrusted data.
+
+`web.crawl` fetches same-origin HTML links only, respects the same scope, exclusions and request budget, deduplicates URLs, never leaves the starting origin and stops at depth 2, 10 pages or the engagement budget, marking the result truncated. Every page observation is recorded as `web_observation` evidence; findings cite the `web.request` or `web.crawl` evidence ID. This release still has no Nuclei/ZAP scan, authenticated role matrix or general network discovery.
 
 ## Project mount
 

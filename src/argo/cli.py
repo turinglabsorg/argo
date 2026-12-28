@@ -42,6 +42,11 @@ def main():
     sub.add_argument("--test-database", choices=["off", "mongodb"], default="off", help="Start a temporary database on isolated worker loopback")
     sub.add_argument("--intelligence", choices=["offline", "connected"], help="Override saved CVE intelligence mode for this task")
     sub.add_argument("--mcp-profile", type=Path)
+    sub.add_argument(
+        "--engagement",
+        type=Path,
+        help="Authorized engagement file; enables scoped web.request and web.crawl through its broker",
+    )
     sub.add_argument("--max-steps", type=int, default=None, help="Explicit action cap (1-40); otherwise includes a bounded per-finding verification budget")
     sub.add_argument("--planner", choices=MODELS, help="Explicit local coordinator override; otherwise use the TUI-selected coding profile")
     commands.add_parser("mcp-tools").add_argument("--profile", type=Path)
@@ -92,6 +97,7 @@ def main():
         elif args.command == "agent":
             options = {
                 "use_mcp": not args.no_mcp,
+                "engagement": load(args.engagement) if args.engagement else None,
                 "profile": load_profile(args.mcp_profile) if args.mcp_profile else None,
                 "max_steps": args.max_steps,
                 "test_database": args.test_database,
