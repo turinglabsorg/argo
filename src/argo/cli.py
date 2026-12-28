@@ -53,6 +53,7 @@ def main():
     sub.add_argument("--phase", choices=["all", "matrix", "scan", "verify"], default="all", help="One engagement block inside the 30-minute budget: matrix, scan (one origin), verify, or all")
     sub.add_argument("--origin", metavar="URL", help="Restrict this block to one authorized web origin (per-origin scan blocks)")
     sub.add_argument("--findings-from", dest="findings_from", metavar="RUN_ID", help="Continue the unresolved findings of a saved run in the same state directory (verify phase)")
+    sub.add_argument("--findings-limit", dest="findings_limit", type=int, metavar="N", help="Verify at most N carried findings in this block; the rest stay pending for later blocks")
     sub.add_argument("--planner", choices=MODELS, help="Explicit local coordinator override; otherwise use the TUI-selected coding profile")
     commands.add_parser("mcp-tools").add_argument("--profile", type=Path)
     init = commands.add_parser("init")
@@ -113,6 +114,7 @@ def main():
                 "intelligence_mode": args.intelligence or load_mode(args.state_dir.parent / "intelligence-settings.json"),
                 "phase": args.phase,
                 "origin_filter": args.origin,
+                "verify_limit": args.findings_limit,
                 "on_progress": lambda event: print(json.dumps(event), file=sys.stderr, flush=True),
             }
             if args.planner:

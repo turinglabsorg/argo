@@ -388,7 +388,7 @@ def run_agent(
     on_progress=lambda _: None, max_steps=None, planner=CODER, validation=None, required_reviews=(),
     coding=None, project=None, intelligence_mode="offline", test_database="off", skip_local_reviews=False,
     audit_only=False, config=None, task_deadline=None, engagement=None, run_id=None, phase="all",
-    carried_findings=None, origin_filter=None,
+    carried_findings=None, origin_filter=None, verify_limit=None,
 ):
     if not isinstance(task, str) or not task.strip() or len(task) > 8000:
         raise ValueError("Provide a task of 1–8000 characters")
@@ -408,6 +408,11 @@ def run_agent(
         raise ValueError("carried_findings must be a list of at most 500 findings")
     if carried_findings is not None and phase != "verify":
         raise ValueError("Carried findings are accepted only in the verify phase")
+    if verify_limit is not None:
+        if type(verify_limit) is not int or not 1 <= verify_limit <= 50:
+            raise ValueError("verify_limit must be an integer between 1 and 50")
+        if phase != "verify" or not carried_findings:
+            raise ValueError("verify_limit requires a verify phase with carried findings")
     if engagement is not None and not isinstance(engagement, Engagement):
         raise ValueError("engagement must be an Engagement loaded through argo.scope.load")
     if origin_filter is not None:
@@ -448,6 +453,8 @@ def run_agent(
     } if web_enabled else "disabled"
     policy["audit"] = "findings_and_report_only" if audit_only else "repair_enabled"
     policy["phase"] = phase
+    if verify_limit is not None:
+        policy["verify_limit"] = verify_limit
     policy["finding_reviews"] = {"model": reviewer_model(), "required_phases": ["finding", "fix"]}
     policy["local_reviews"] = "skipped_by_operator" if skip_local_reviews else "enabled"
     policy["inference"] = config.policy()
@@ -461,6 +468,10 @@ def run_agent(
     deadline = min(ceiling, budget)
     policy["task_deadline_seconds"] = budget
     status, summary, gaps, events, final_files = "failed", "", [], [], dict(seed)
+    findings = [dict(item) for item in (carried_findings or [])]
+    verify_active = [item["id"] for item in findings if state(item) not in RESOLVED]
+    if verify_limit is not None:
+        verify_active = verify_active[:verify_limit]
     context_recoveries, worker_details = [], None
     if skip_local_reviews:
         gaps.append("Local specialist reviews, including mandatory Qwen finding/fix review, were skipped by operator choice. Runtime tests and source/test bindings remain enforced; no independent model review was performed.")
@@ -468,6 +479,8 @@ def run_agent(
         gaps.append("Operator selected audit-only: findings, dedicated tests and the report are in scope; production source repair is disabled.")
     if carried_findings:
         gaps.append(f"Carried {len(carried_findings)} unresolved findings from an earlier run; their prior evidence IDs remain in that run's evidence store.")
+    if verify_limit is not None:
+        gaps.append(f"Verify block processes at most {len(verify_active)} findings: {', '.join(verify_active)}. The rest stay pending for a later block.")
     if not skip_local_reviews:
         gaps.extend(config.gaps())
     snapshot = None
@@ -478,7 +491,6 @@ def run_agent(
     consecutive_errors = 0
     finding_test_results = {}
     provider_usage_events, usage_records = [], []
-    findings = [dict(item) for item in (carried_findings or [])]
     executed_scans = set()
     executed_matrix = False
     project_inventory, cve_catalog = None, None
@@ -716,7 +728,7 @@ def run_agent(
                 }
                 opening = [
                     {"role": "system", "content": SYSTEM + VERIFICATION_GUIDANCE + (SKIPPED_REVIEW_GUIDANCE if skip_local_reviews else REVIEW_GUIDANCE) + (AUDIT_GUIDANCE if audit_only else "") + (LARGE_PROJECT_GUIDANCE if large_project else "") + (WEB_GUIDANCE if web_enabled else "") + (WEB_REPRO_GUIDANCE if web_enabled else "") + "\nTool argument schemas:\n" + json.dumps(catalog)},
-                    {"role": "user", "content": json.dumps({"operator_task": task, "workspace_mode": ("large project mounted read/write" if large_project else "project mounted read/write") if project else "disposable copy", "initial_files": list(seed)[:30], "initial_file_count": len(seed), **({"project_map": {"file_count": project_map["file_count"], "total_bytes": project_map["total_bytes"], "truncated": project_map["truncated"], "working_set_budget": project_map["working_set_budget"], "focused_paths": sorted(tracked)}} if large_project else {})})},
+                    {"role": "user", "content": json.dumps({"operator_task": task, "workspace_mode": ("large project mounted read/write" if large_project else "project mounted read/write") if project else "disposable copy", "initial_files": list(seed)[:30], "initial_file_count": len(seed), **({"project_map": {"file_count": project_map["file_count"], "total_bytes": project_map["total_bytes"], "truncated": project_map["truncated"], "working_set_budget": project_map["working_set_budget"], "focused_paths": sorted(tracked)}} if large_project else {}), **({"verify_block": {"phase": phase, "finding_ids": verify_active, "total_pending": sum(1 for item in findings if state(item) not in RESOLVED)}} if phase != "all" and web_enabled else {})})},
                 ]
                 closing = {"role": "user", "content": "Continue with the next action from the latest result. Do not repeat completed work.\nController status:\n" + json.dumps(context)}
                 try:
@@ -962,11 +974,15 @@ def run_agent(
                         result = run_tests(workspace, item, arguments, record_case, export=snapshot if large_project else None)
                     elif name == "findings.web_test" and web_session is not None:
                         item = selected_finding(findings, arguments["finding_id"])
+                        if verify_limit is not None and item["id"] not in verify_active:
+                            raise ValueError("This verify block processes only these findings: " + ", ".join(verify_active) + ". Leave the rest pending for a later block.")
                         result = run_web_probes(web_session, item, arguments)
                     elif name == "findings.web_verdict" and web_session is not None:
                         if audit_only and arguments["interpretation"] == "fixed":
                             raise ValueError("Audit-only runs cannot record verified fixes. Use reproduced, refuted, inconclusive, or findings.defer.")
                         item = selected_finding(findings, arguments["finding_id"])
+                        if verify_limit is not None and item["id"] not in verify_active:
+                            raise ValueError("This verify block processes only these findings: " + ", ".join(verify_active) + ". Leave the rest pending for a later block.")
                         if not is_web_finding(item):
                             raise ValueError("findings.web_verdict applies only to web findings")
                         if not any(event["tool"] == "findings.web_test" and event["evidence_id"] == arguments["test_evidence_id"] for event in events):

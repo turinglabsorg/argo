@@ -72,6 +72,10 @@ def test_run_agent_validates_block_options(tmp_path):
     with pytest.raises(ValueError, match="scan blocks"):
         run_agent("Check", tmp_path, phase="matrix", origin_filter="https://app.example.test",
                   engagement=engagement, use_mcp=False)
+    with pytest.raises(ValueError, match="verify_limit requires"):
+        run_agent("Check", tmp_path, phase="all", verify_limit=2, use_mcp=False)
+    with pytest.raises(ValueError, match="between 1 and 50"):
+        run_agent("Check", tmp_path, phase="verify", carried_findings=[PENDING], verify_limit=0, use_mcp=False)
 
 
 def test_origin_filter_refuses_other_authorized_origins_before_any_request(tmp_path):
@@ -108,6 +112,7 @@ def test_cli_findings_from_and_origin_are_passed_to_the_run(tmp_path, monkeypatc
     assert main() == 0
     assert [item["id"] for item in captured["carried_findings"]] == [PENDING["id"]]
     assert captured["phase"] == "verify"
+    assert captured["verify_limit"] is None
 
 
 @pytest.mark.live
