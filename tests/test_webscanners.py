@@ -507,6 +507,8 @@ def test_live_zap_baseline_reaches_https_target_through_broker(tmp_path):
     with target(tls=True) as endpoint:
         session = make_session(tmp_path, endpoint, seconds=300)
         result = scan_web("zap", session, endpoint + "/")
+        if result["status"] != "completed":
+            print("ZAP_HTTPS_GAPS " + " || ".join(result["gaps"]))
         assert result["status"] == "completed", result["gaps"]
         assert result["scan_requests"] >= 1
         assert all(item["path"].startswith(endpoint) for item in result["findings"])
