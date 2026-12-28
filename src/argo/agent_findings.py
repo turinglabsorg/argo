@@ -93,7 +93,7 @@ def tool_findings(data, evidence_id):
         ).model_dump() for item in result.get("candidates", [])]
     elif tool == "findings.record":
         values = result.get("findings", [])
-    elif tool in {"web.nuclei", "web.zap"}:
+    elif tool in {"web.nuclei", "web.zap", "web.matrix"}:
         return web_findings(result, evidence_id, tool)
     elif tool == "python.run" and result.get("exit_code") == 0:
         try:

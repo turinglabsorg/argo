@@ -4,7 +4,7 @@ An executable MVP now covers the Textual TUI, core CLI, authorization binding, s
 
 The isolated agent now adds a configurable Ollama/OpenAI/Anthropic-compatible coder/coordinator, executable tool loop, a read/write project mount and optional disposable Docker workspace, pytest/Bandit and targeted Node controls, project-matched OSV/NVD/EPSS/KEV intelligence with persistent Findings and three concurrent applicability reviewers, exported code/diffs, verified workspace continuation, public Streamable HTTP MCP access, and engagement-scoped `web.request`/`web.crawl` plus curated Nuclei and ZAP baseline scans through the HTTP broker. See [isolated-agent.md](isolated-agent.md) for the shipped contracts and boundaries.
 
-Remaining work includes authenticated/stdio MCP, the CVE sidecar, authenticated API role matrices, general network discovery, abrupt-crash recovery hardening, more runtimes/lockfile formats, and the larger held-out model evaluation corpus. The first real engagement still requires an operator-selected target.
+The isolated agent also executes an operator-declared, read-only authorization matrix (`web.matrix`) with Hush-bound per-origin credentials. Remaining work includes authenticated/stdio MCP, the CVE sidecar, general network discovery, abrupt-crash recovery hardening, more runtimes/lockfile formats, and the larger held-out model evaluation corpus. The first real engagement still requires an operator-selected target.
 
 ## M0 — Deterministic foundation
 
@@ -62,7 +62,7 @@ Complete one vertical demo across M0–M3 before expanding the tool catalog.
 
 ## M4 — First operator-selected staging engagement
 
-Configure a real target provided by the operator. Add authenticated API testing using named test-account credentials and an explicit role/object authorization matrix. Add the restricted Nmap connect adapter only after its independent IP/port network boundary passes integration tests.
+Configure a real target provided by the operator. Authenticated API testing uses named test-account credentials and an explicit role/object authorization matrix (`web.matrix`, read-only methods). Add the restricted Nmap connect adapter only after its independent IP/port network boundary passes integration tests.
 
 Acceptance:
 

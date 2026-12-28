@@ -68,8 +68,44 @@ def normalize(engagement: Engagement) -> Engagement:
         raise ScopeError("Web actions require an explicit origin")
     if result.actions.network_discovery or result.scope.network_ranges or result.scope.network_ports:
         raise ScopeError("Network scanning is not enabled in this release")
-    if result.credential_refs:
-        raise ScopeError("Authenticated target workflows are not enabled in this release")
+    if result.credential_refs or result.authorization_matrix:
+        if not result.actions.web_validate:
+            raise ScopeError("Authenticated target workflows require web validation")
+        names, bindings, secrets = set(), set(), set()
+        for credential in result.credential_refs:
+            if credential.name in names or credential.hush_ref in secrets:
+                raise ScopeError("Credential names and Hush references must be unique")
+            if credential.role == "anonymous":
+                raise ScopeError("The anonymous role cannot carry a credential")
+            credential.origin = origin(credential.origin)
+            if credential.origin not in result.scope.web_origins:
+                raise ScopeError("Credential origin must be in the authorized web scope")
+            if (credential.origin, credential.role) in bindings:
+                raise ScopeError("A role can carry only one credential per origin")
+            names.add(credential.name)
+            secrets.add(credential.hush_ref)
+            bindings.add((credential.origin, credential.role))
+        roles = {credential.role for credential in result.credential_refs}
+        checks = set()
+        for item in result.authorization_matrix:
+            if item.id in checks:
+                raise ScopeError("Matrix check identifiers must be unique")
+            item.origin = origin(item.origin)
+            if item.origin not in result.scope.web_origins:
+                raise ScopeError("Matrix origin must be in the authorized web scope")
+            if item.method not in result.scope.http_methods:
+                raise ScopeError("Matrix method is not permitted by the engagement")
+            check_path(item.path, result.scope.excluded_path_prefixes)
+            if item.role != "anonymous" and (item.role not in roles or (item.origin, item.role) not in bindings):
+                raise ScopeError("Matrix role has no credential bound to its origin")
+            if item.expect == "denied" and item.forbidden_fields:
+                raise ScopeError("Forbidden fields belong to an allowed matrix row")
+            fields = []
+            for name in item.forbidden_fields:
+                if not re.fullmatch(r"[a-z_][a-z0-9_]{0,63}", name) or name in fields:
+                    raise ScopeError("Invalid or duplicate forbidden field name")
+                fields.append(name)
+            checks.add(item.id)
     intel = result.intelligence
     if intel.disclosure.target_identifiers:
         raise ScopeError("Target identifier disclosure is not enabled")
