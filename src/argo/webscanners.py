@@ -15,6 +15,7 @@ import ipaddress
 import json
 import math
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -42,7 +43,7 @@ MAX_RECORDS = 200
 REPORT_LIMIT = 8 * 1024 * 1024
 
 
-def verify_templates(manifest_path=None, directory=None):
+def verify_templates(manifest_path=None, directory=None, subset=None):
     manifest_path = Path(manifest_path or TEMPLATE_MANIFEST)
     directory = Path(directory or TEMPLATES)
     manifest = json.loads(manifest_path.read_text())
@@ -60,6 +61,19 @@ def verify_templates(manifest_path=None, directory=None):
         entries, expected_aggregate, origin, revision = None, None, "", ""
     if not isinstance(entries, list) or not entries or not isinstance(expected_aggregate, str):
         raise ValueError("curated template manifest is empty")
+    if subset is not None:
+        parts = subset.strip("/").split("/") if isinstance(subset, str) else []
+        if not parts or any(
+            part in {"", ".", ".."} or not re.fullmatch(r"[A-Za-z0-9_.-]+", part) for part in parts
+        ):
+            raise ValueError("invalid curated template subset")
+        subset = "/".join(parts)
+        entries = [
+            entry for entry in entries
+            if isinstance(entry, dict) and str(entry.get("path", "")).startswith(subset + "/")
+        ]
+        if not entries:
+            raise ValueError("curated template subset is empty")
     lines, expected = [], set()
     for entry in entries:
         if not isinstance(entry, dict):
@@ -83,17 +97,26 @@ def verify_templates(manifest_path=None, directory=None):
         expected.add(name)
         lines.append(f"{digest}  {name}\n")
     aggregate = hashlib.sha256("".join(lines).encode()).hexdigest()
-    if aggregate != expected_aggregate:
-        raise ValueError("curated template aggregate mismatch")
-    present = {str(path.relative_to(directory)) for path in directory.rglob("*") if path.is_file()}
-    if present != expected:
-        raise ValueError("curated template directory does not match the manifest")
-    return {
+    if subset is None:
+        if aggregate != expected_aggregate:
+            raise ValueError("curated template aggregate mismatch")
+        present = {str(path.relative_to(directory)) for path in directory.rglob("*") if path.is_file()}
+        if present != expected:
+            raise ValueError("curated template directory does not match the manifest")
+    else:
+        base = directory / subset
+        present = {str(path.relative_to(directory)) for path in base.rglob("*") if path.is_file()}
+        if present != expected:
+            raise ValueError("curated template directory does not match the manifest")
+    verified = {
         "source": origin,
         "revision": revision,
         "aggregate_sha256": aggregate,
         "count": len(entries),
     }
+    if subset is not None:
+        verified["subset"] = subset
+    return verified
 
 
 def _runtime():
@@ -281,7 +304,7 @@ def _start_relay(docker, tool, image, container, network_name, proxy_port):
         return None, redact(str(exc))[:200]
 
 
-def _docker_arguments(docker_bin, tool, image, container, network_name, timeout_seconds, target, proxy_host, proxy_port, templates, output_directory, zap_home, ca_directory=None):
+def _docker_arguments(docker_bin, tool, image, container, network_name, timeout_seconds, target, proxy_host, proxy_port, templates, output_directory, zap_home, ca_directory=None, subset=None):
     arguments = [
         docker_bin,
         "run",
@@ -323,7 +346,7 @@ def _docker_arguments(docker_bin, tool, image, container, network_name, timeout_
             "-u",
             target,
             "-t",
-            "/templates",
+            f"/templates/{subset}" if subset is not None else "/templates",
             "-jsonl",
             "-silent",
             "-no-color",
@@ -501,7 +524,7 @@ def deduplicate(findings):
     return unique
 
 
-def scan_web(tool, session, url, docker="docker", templates=None, template_manifest=None):
+def scan_web(tool, session, url, docker="docker", templates=None, template_manifest=None, subset=None):
     engagement = session.engagement
     broker = session.broker
     store = session.store
@@ -509,6 +532,8 @@ def scan_web(tool, session, url, docker="docker", templates=None, template_manif
     check_authorization(engagement)
     if tool not in TOOLS:
         raise ValueError("Unknown web scanner")
+    if subset is not None and tool != "nuclei":
+        raise ValueError("Only Nuclei scans accept a template subset")
     if not engagement.actions.web_validate:
         raise ScopeError("Active web validation is not enabled by the engagement")
     target = clean_url(url)
@@ -529,10 +554,15 @@ def scan_web(tool, session, url, docker="docker", templates=None, template_manif
         if tool == "nuclei":
             templates_dir = Path(templates or TEMPLATES)
             try:
-                template_info = verify_templates(template_manifest, templates_dir)
+                template_info = verify_templates(template_manifest, templates_dir, subset=subset)
             except (OSError, ValueError) as exc:
                 gaps.append(f"nuclei: curated templates unavailable ({redact(str(exc))[:200]}); scan did not run")
                 return _finish(store, tool, target, image, "unavailable", template_info, gaps, findings, records, broker, before, denied)
+            if subset is not None:
+                gaps.append(
+                    f"nuclei: scan limited to curated templates under {subset};"
+                    " templates outside this subset were not tested in this run"
+                )
         else:
             templates_dir = None
         if shutil.which(docker) is None:
@@ -598,8 +628,9 @@ def scan_web(tool, session, url, docker="docker", templates=None, template_manif
                     )
             arguments = _docker_arguments(
                 docker, tool, image, container, network_name, timeout_seconds, target,
-                proxy_host, proxy_port, templates_dir, output_directory, zap_home, ca_directory,
+                proxy_host, proxy_port, templates_dir, output_directory, zap_home, ca_directory, subset,
             )
+            scanner_started = time.monotonic()
             try:
                 exit_code, stdout, stderr = command(arguments, timeout_seconds + 10, check)
                 stdout = stdout.decode(errors="replace") if isinstance(stdout, bytes) else stdout
@@ -621,7 +652,14 @@ def scan_web(tool, session, url, docker="docker", templates=None, template_manif
                 status = "failed"
             elif tool == "nuclei":
                 if exit_code != 0:
-                    gaps.append(f"{tool}: isolated scanner failed (exit {exit_code} {_reason(stderr or stdout)})")
+                    elapsed = time.monotonic() - scanner_started
+                    if elapsed >= timeout_seconds - 2:
+                        gaps.append(
+                            f"{tool}: scan exceeded the {timeout_seconds}s tool deadline"
+                            f" (scanner stopped after {int(elapsed)}s, exit {exit_code}); coverage is incomplete"
+                        )
+                    else:
+                        gaps.append(f"{tool}: isolated scanner failed (exit {exit_code} {_reason(stderr or stdout)})")
                     status = "failed"
                 else:
                     parse_errors = 0

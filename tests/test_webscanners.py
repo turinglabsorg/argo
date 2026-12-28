@@ -322,6 +322,16 @@ def test_template_manifest_detects_change_and_extra_file(tmp_path):
 def test_curated_template_subset_stays_within_engagement_budget():
     verified = verify_templates()
     assert 450 <= verified["count"] <= 550
+    exposures = verify_templates(subset="http/exposures")
+    misconfiguration = verify_templates(subset="http/misconfiguration")
+    assert exposures["subset"] == "http/exposures" and 250 <= exposures["count"] <= 350
+    assert misconfiguration["subset"] == "http/misconfiguration" and 150 <= misconfiguration["count"] <= 300
+    assert exposures["aggregate_sha256"] != misconfiguration["aggregate_sha256"]
+    assert exposures["count"] + misconfiguration["count"] < verified["count"]
+    with pytest.raises(ValueError, match="subset is empty"):
+        verify_templates(subset="http/technologies")
+    with pytest.raises(ValueError, match="invalid curated template subset"):
+        verify_templates(subset="../http")
     manifest = json.loads(TEMPLATE_MANIFEST.read_text())
     paths = [entry["path"] for entry in manifest["templates"]["files"]]
     assert len(paths) == verified["count"] == manifest["templates"]["count"]
@@ -652,3 +662,36 @@ def test_missing_relay_is_a_gap_not_clean(tmp_path, monkeypatch):
         assert result["status"] == "unavailable" and result["findings"] == []
         assert any("broker relay unavailable" in gap for gap in result["gaps"])
         assert session.broker.requests == 0
+
+
+def test_scan_web_rejects_subset_for_zap_and_reports_timeout(tmp_path, monkeypatch):
+    from argo import webscanners
+
+    with target() as endpoint:
+        session = make_session(tmp_path, endpoint)
+        with pytest.raises(ValueError, match="Only Nuclei"):
+            scan_web("zap", session, endpoint + "/deep", subset="http/exposures")
+        session = make_session(tmp_path, endpoint, seconds=4)
+        directory, manifest = template_fixture(tmp_path)
+        fake = tmp_path / "fake-docker-timeout"
+        fake.write_text(
+            "#!/bin/sh\n"
+            "case \"$1 $2\" in\n"
+            "  'network create') exit 0;;\n"
+            "  'network inspect') echo 127.0.0.1; exit 0;;\n"
+            "  'network rm') exit 0;;\n"
+            "esac\n"
+            "case \"$1\" in\n"
+            "  run) sleep 3; exit 2;;\n"
+            "esac\n"
+            "exit 0\n"
+        )
+        fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+        monkeypatch.setattr(webscanners, "_docker_desktop", lambda docker: False)
+        result = scan_web(
+            "nuclei", session, endpoint + "/deep", docker=str(fake),
+            templates=directory, template_manifest=manifest, subset="http",
+        )
+        assert result["status"] == "failed" and result["findings"] == []
+        assert any("tool deadline" in gap and "exit 2" in gap for gap in result["gaps"])
+        assert any("limited to curated templates under http" in gap for gap in result["gaps"])

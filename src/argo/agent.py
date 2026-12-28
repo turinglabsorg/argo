@@ -388,7 +388,7 @@ def run_agent(
     on_progress=lambda _: None, max_steps=None, planner=CODER, validation=None, required_reviews=(),
     coding=None, project=None, intelligence_mode="offline", test_database="off", skip_local_reviews=False,
     audit_only=False, config=None, task_deadline=None, engagement=None, run_id=None, phase="all",
-    carried_findings=None, origin_filter=None, verify_limit=None,
+    carried_findings=None, origin_filter=None, verify_limit=None, nuclei_subset=None,
 ):
     if not isinstance(task, str) or not task.strip() or len(task) > 8000:
         raise ValueError("Provide a task of 1–8000 characters")
@@ -422,6 +422,14 @@ def run_agent(
             raise ValueError("origin_filter applies only to scan blocks")
         if origin(origin_filter) not in engagement.scope.web_origins:
             raise ValueError("origin_filter is outside the authorized engagement scope")
+    if nuclei_subset is not None:
+        parts = nuclei_subset.strip("/").split("/") if isinstance(nuclei_subset, str) else []
+        if not parts or any(
+            part in {"", ".", ".."} or not re.fullmatch(r"[A-Za-z0-9_.-]+", part) for part in parts
+        ):
+            raise ValueError("nuclei_subset must be a curated template subdirectory such as http/exposures")
+        if phase not in {"all", "scan"}:
+            raise ValueError("nuclei_subset applies only to scan blocks")
     origin_limit = origin(origin_filter) if origin_filter is not None else None
     web_enabled = engagement is not None and (engagement.actions.web_observe or engagement.actions.web_validate)
     if web_enabled:
@@ -455,6 +463,8 @@ def run_agent(
     policy["phase"] = phase
     if verify_limit is not None:
         policy["verify_limit"] = verify_limit
+    if nuclei_subset is not None:
+        policy["nuclei_subset"] = nuclei_subset.strip("/")
     policy["finding_reviews"] = {"model": reviewer_model(), "required_phases": ["finding", "fix"]}
     policy["local_reviews"] = "skipped_by_operator" if skip_local_reviews else "enabled"
     policy["inference"] = config.policy()
@@ -481,6 +491,10 @@ def run_agent(
         gaps.append(f"Carried {len(carried_findings)} unresolved findings from an earlier run; their prior evidence IDs remain in that run's evidence store.")
     if verify_limit is not None:
         gaps.append(f"Verify block processes at most {len(verify_active)} findings: {', '.join(verify_active)}. The rest stay pending for a later block.")
+    if nuclei_subset is not None:
+        gaps.append(
+            f"Nuclei block limited to curated templates under {nuclei_subset.strip('/')}: templates outside this subset were not tested in this block."
+        )
     if not skip_local_reviews:
         gaps.extend(config.gaps())
     snapshot = None
@@ -1047,7 +1061,10 @@ def run_agent(
                                 arguments["url"], arguments.get("depth", 1), arguments.get("max_pages", 5)
                             )
                     elif name in {"web.nuclei", "web.zap"} and web_session is not None:
-                        result = scan_web(name.removeprefix("web."), web_session, arguments["url"])
+                        result = scan_web(
+                            name.removeprefix("web."), web_session, arguments["url"],
+                            subset=nuclei_subset.strip("/") if name == "web.nuclei" and nuclei_subset else None,
+                        )
                         executed_scans.add(name)
                         if result["gaps"]:
                             gaps.extend(result["gaps"])
