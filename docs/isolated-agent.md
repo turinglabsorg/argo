@@ -100,6 +100,8 @@ Snapshots skip hidden/dependency/build directories, binary/unreadable files and 
 
 Individual execution has a 50-second deadline; the installed Vitest suite has 300 seconds. Both retain bounded output and descendant cleanup. Cancellation removes the container and detached descendants. Already-written project changes remain after cancellation, timeout or test failure. There is no automatic rollback. Abrupt controller failure can leave a container. This is a development container, not a malware-analysis VM.
 
+Engagement blocks: `--phase matrix`, `--phase scan --origin URL` and `--phase verify --findings-from RUN_ID [--findings-limit N]` run one bounded part of an engagement. A scan block refuses requests to other authorized origins before any traffic; a verify block carries unresolved findings of an earlier saved run in the same state directory, keeps their IDs, processes at most the limit and leaves the rest pending for the next block. Default product budget is 30 minutes; an explicit `--deadline` overrides it. Runs write `verification/` scripts with the locked probes of each finding.
+
 ## Reports and continuation
 
 Each run stores code snapshots, changes.diff, model metadata, tool records, test-file hashes and integrity evidence. Reports retain kind: isolated_agent for compatibility and add project and coding_profile.

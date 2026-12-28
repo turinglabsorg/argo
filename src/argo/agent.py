@@ -80,7 +80,7 @@ from argo.providers import (
     model_limits,
 )
 from argo.scanners import read_sources
-from argo.scope import check_authorization
+from argo.scope import check_authorization, origin
 from argo.test_database import database_mode
 from argo.webagent import MAX_DEPTH, MAX_PAGES, WebSession
 from argo.webmatrix import run_matrix
@@ -104,6 +104,9 @@ from argo.workspace import Workspace, project_directory, validate_files, validat
 
 MAX_ACTION_ERRORS = 5
 DEFAULT_TASK_DEADLINE = 14400
+# Product budget: a usable engagement completes inside 30 minutes. An explicit
+# --deadline overrides it; provider retries and model reviews extend only up to it.
+PRODUCT_DEADLINE_SECONDS = 1800
 
 
 def obj(properties=None):
@@ -384,7 +387,8 @@ def run_agent(
     task, state_root, seed=None, profile=None, use_mcp=True, cancelled=lambda: False,
     on_progress=lambda _: None, max_steps=None, planner=CODER, validation=None, required_reviews=(),
     coding=None, project=None, intelligence_mode="offline", test_database="off", skip_local_reviews=False,
-    audit_only=False, config=None, task_deadline=None, engagement=None, run_id=None,
+    audit_only=False, config=None, task_deadline=None, engagement=None, run_id=None, phase="all",
+    carried_findings=None, origin_filter=None, verify_limit=None,
 ):
     if not isinstance(task, str) or not task.strip() or len(task) > 8000:
         raise ValueError("Provide a task of 1–8000 characters")
@@ -398,8 +402,27 @@ def run_agent(
         raise ValueError("task_deadline must be between 60 seconds and 30 days")
     if skip_local_reviews and required_reviews:
         raise ValueError("Cannot skip local reviews while requiring specialist reviews")
+    if phase not in {"all", "matrix", "scan", "verify"}:
+        raise ValueError("phase must be all, matrix, scan or verify")
+    if carried_findings is not None and (not isinstance(carried_findings, list) or len(carried_findings) > 500):
+        raise ValueError("carried_findings must be a list of at most 500 findings")
+    if carried_findings is not None and phase != "verify":
+        raise ValueError("Carried findings are accepted only in the verify phase")
+    if verify_limit is not None:
+        if type(verify_limit) is not int or not 1 <= verify_limit <= 50:
+            raise ValueError("verify_limit must be an integer between 1 and 50")
+        if phase != "verify" or not carried_findings:
+            raise ValueError("verify_limit requires a verify phase with carried findings")
     if engagement is not None and not isinstance(engagement, Engagement):
         raise ValueError("engagement must be an Engagement loaded through argo.scope.load")
+    if origin_filter is not None:
+        if engagement is None or not isinstance(origin_filter, str):
+            raise ValueError("origin_filter requires a web engagement")
+        if phase != "scan":
+            raise ValueError("origin_filter applies only to scan blocks")
+        if origin(origin_filter) not in engagement.scope.web_origins:
+            raise ValueError("origin_filter is outside the authorized engagement scope")
+    origin_limit = origin(origin_filter) if origin_filter is not None else None
     web_enabled = engagement is not None and (engagement.actions.web_observe or engagement.actions.web_validate)
     if web_enabled:
         check_authorization(engagement)
@@ -426,8 +449,12 @@ def run_agent(
         "scanners": list(SCAN_TOOLS) if engagement.actions.web_validate else [],
         "matrix_checks": len(engagement.authorization_matrix),
         "credential_roles": sorted({item.role for item in engagement.credential_refs}),
+        "origin_filter": origin_limit,
     } if web_enabled else "disabled"
     policy["audit"] = "findings_and_report_only" if audit_only else "repair_enabled"
+    policy["phase"] = phase
+    if verify_limit is not None:
+        policy["verify_limit"] = verify_limit
     policy["finding_reviews"] = {"model": reviewer_model(), "required_phases": ["finding", "fix"]}
     policy["local_reviews"] = "skipped_by_operator" if skip_local_reviews else "enabled"
     policy["inference"] = config.policy()
@@ -437,14 +464,23 @@ def run_agent(
     live = LiveProgress(store.path, store.run_id)
     started = time.monotonic()
     ceiling = task_deadline if task_deadline is not None else DEFAULT_TASK_DEADLINE
-    deadline = ceiling if connected_audit or skip_local_reviews or set(required_reviews) & {ANALYST, QWEN} else min(1800, ceiling)
-    policy["task_deadline_seconds"] = ceiling
+    budget = task_deadline if task_deadline is not None else PRODUCT_DEADLINE_SECONDS
+    deadline = min(ceiling, budget)
+    policy["task_deadline_seconds"] = budget
     status, summary, gaps, events, final_files = "failed", "", [], [], dict(seed)
+    findings = [dict(item) for item in (carried_findings or [])]
+    verify_active = [item["id"] for item in findings if state(item) not in RESOLVED]
+    if verify_limit is not None:
+        verify_active = verify_active[:verify_limit]
     context_recoveries, worker_details = [], None
     if skip_local_reviews:
         gaps.append("Local specialist reviews, including mandatory Qwen finding/fix review, were skipped by operator choice. Runtime tests and source/test bindings remain enforced; no independent model review was performed.")
     if audit_only:
         gaps.append("Operator selected audit-only: findings, dedicated tests and the report are in scope; production source repair is disabled.")
+    if carried_findings:
+        gaps.append(f"Carried {len(carried_findings)} unresolved findings from an earlier run; their prior evidence IDs remain in that run's evidence store.")
+    if verify_limit is not None:
+        gaps.append(f"Verify block processes at most {len(verify_active)} findings: {', '.join(verify_active)}. The rest stay pending for a later block.")
     if not skip_local_reviews:
         gaps.extend(config.gaps())
     snapshot = None
@@ -455,7 +491,6 @@ def run_agent(
     consecutive_errors = 0
     finding_test_results = {}
     provider_usage_events, usage_records = [], []
-    findings = []
     executed_scans = set()
     executed_matrix = False
     project_inventory, cve_catalog = None, None
@@ -479,7 +514,7 @@ def run_agent(
         nonlocal deadline
         details = {"operation": operation, "model": coder if operation == "coding" else planner, **event}
         if event["phase"] == "waiting":
-            deadline = min(ceiling, deadline + 360 + event["delay_seconds"])
+            deadline = min(budget, deadline + 360 + event["delay_seconds"])
         identity = store.add("provider_retry", details)
         provider_retry_events.append(identity)
         progress("provider retry", details["model"], provider_retry=details)
@@ -537,6 +572,19 @@ def run_agent(
         if web_enabled:
             catalog.update(web_tool_schemas(engagement))
             catalog.update(WEB_REPRO_TOOLS)
+        if carried_findings:
+            store.add("carried_findings", {"count": len(carried_findings), "ids": [item["id"] for item in carried_findings]})
+            progress("carried findings", findings=carried_findings)
+        if origin_filter is not None:
+            gaps.append("Origin block limited to " + origin_limit + ": requests to other authorized origins are refused.")
+        if phase != "all":
+            phase_tools = {
+                "matrix": {"web.matrix", "web.request", "web.crawl", "findings.list", "finish"},
+                "scan": {"web.nuclei", "web.zap", "web.request", "web.crawl", "findings.list", "finish"},
+                "verify": {"findings.web_test", "findings.web_verdict", "findings.list", "findings.defer", "finish"},
+            }[phase]
+            catalog = {name: schema for name, schema in catalog.items() if name in phase_tools or not name.startswith(("web.", "findings."))}
+            gaps.append(f"Phase {phase}: only this block runs in this 30-minute budget; findings stay pending for the verify phase.")
             gaps.append(
                 "Web tools accept only the engagement's declared origins, methods and request budget;"
                 + (
@@ -550,7 +598,7 @@ def run_agent(
                     else " no authorization matrix is declared."
                 )
             )
-        web_session = WebSession(engagement, store, check) if web_enabled else None
+        web_session = WebSession(engagement, store, check, origin_limit=origin_limit) if web_enabled else None
         mcp = MCPClient(profile or default_profile(), check) if use_mcp else None
         if mcp:
             progress("mcp discovery")
@@ -680,7 +728,7 @@ def run_agent(
                 }
                 opening = [
                     {"role": "system", "content": SYSTEM + VERIFICATION_GUIDANCE + (SKIPPED_REVIEW_GUIDANCE if skip_local_reviews else REVIEW_GUIDANCE) + (AUDIT_GUIDANCE if audit_only else "") + (LARGE_PROJECT_GUIDANCE if large_project else "") + (WEB_GUIDANCE if web_enabled else "") + (WEB_REPRO_GUIDANCE if web_enabled else "") + "\nTool argument schemas:\n" + json.dumps(catalog)},
-                    {"role": "user", "content": json.dumps({"operator_task": task, "workspace_mode": ("large project mounted read/write" if large_project else "project mounted read/write") if project else "disposable copy", "initial_files": list(seed)[:30], "initial_file_count": len(seed), **({"project_map": {"file_count": project_map["file_count"], "total_bytes": project_map["total_bytes"], "truncated": project_map["truncated"], "working_set_budget": project_map["working_set_budget"], "focused_paths": sorted(tracked)}} if large_project else {})})},
+                    {"role": "user", "content": json.dumps({"operator_task": task, "workspace_mode": ("large project mounted read/write" if large_project else "project mounted read/write") if project else "disposable copy", "initial_files": list(seed)[:30], "initial_file_count": len(seed), **({"project_map": {"file_count": project_map["file_count"], "total_bytes": project_map["total_bytes"], "truncated": project_map["truncated"], "working_set_budget": project_map["working_set_budget"], "focused_paths": sorted(tracked)}} if large_project else {}), **({"verify_block": {"phase": phase, "finding_ids": verify_active, "total_pending": sum(1 for item in findings if state(item) not in RESOLVED)}} if phase != "all" and web_enabled else {})})},
                 ]
                 closing = {"role": "user", "content": "Continue with the next action from the latest result. Do not repeat completed work.\nController status:\n" + json.dumps(context)}
                 try:
@@ -720,9 +768,9 @@ def run_agent(
                         if invalidate(findings, final_files, workspace.call("manifests")["files"]):
                             progress("findings", findings=findings)
                         pending = [item["id"] for item in findings if state(item) not in RESOLVED]
-                        if pending:
+                        if pending and phase == "all":
                             raise ValueError("Verify every finding before finishing. Create regression/control tests, run findings.test and findings.verdict; record actual blockers with findings.defer." + (" Web findings use findings.web_test and findings.web_verdict." if any(is_web_finding(item) for item in findings if item["id"] in pending) else ""))
-                        if not skip_local_reviews and missing_reviews(findings):
+                        if phase == "all" and not skip_local_reviews and missing_reviews(findings):
                             raise ValueError("Conclusive findings require Qwen's bound finding review and verified fixes also require its fix review. Call findings.verdict to obtain the mandatory review.")
                         changed = {path for path in seed.keys() | final_files.keys() if seed.get(path) != final_files.get(path)}
                         unfinished_repairs = [item["id"] for item in findings if state(item) == "reproduced" and any(hashlib.sha256(final_files.get(path, "").encode()).hexdigest() != digest for path, digest in item["verification"]["reproduction"]["source_hashes"].items() if path in item["verification"]["reproduction"]["source_paths"])]
@@ -857,7 +905,7 @@ def run_agent(
                         advisory_context = review_context(cve_catalog or {}, arguments["paths"], arguments.get("candidate_ids"))
                         track(arguments["paths"])
                         files = {validate_path(path): workspace.call("read", path=path)["content"] for path in arguments["paths"]}
-                        deadline = ceiling
+                        deadline = min(ceiling, budget)
                         reviews = []
 
                         def completed(model, result):
@@ -882,7 +930,7 @@ def run_agent(
                         files = {validate_path(path): workspace.call("read", path=path)["content"] for path in arguments["paths"]}
                         model = SPECIALISTS[arguments["model"]]
                         if model in {ANALYST, QWEN}:
-                            deadline = ceiling
+                            deadline = min(ceiling, budget)
                         progress(name, model)
                         try:
                             result = {"model": model, **review(
@@ -926,11 +974,15 @@ def run_agent(
                         result = run_tests(workspace, item, arguments, record_case, export=snapshot if large_project else None)
                     elif name == "findings.web_test" and web_session is not None:
                         item = selected_finding(findings, arguments["finding_id"])
+                        if verify_limit is not None and item["id"] not in verify_active:
+                            raise ValueError("This verify block processes only these findings: " + ", ".join(verify_active) + ". Leave the rest pending for a later block.")
                         result = run_web_probes(web_session, item, arguments)
                     elif name == "findings.web_verdict" and web_session is not None:
                         if audit_only and arguments["interpretation"] == "fixed":
                             raise ValueError("Audit-only runs cannot record verified fixes. Use reproduced, refuted, inconclusive, or findings.defer.")
                         item = selected_finding(findings, arguments["finding_id"])
+                        if verify_limit is not None and item["id"] not in verify_active:
+                            raise ValueError("This verify block processes only these findings: " + ", ".join(verify_active) + ". Leave the rest pending for a later block.")
                         if not is_web_finding(item):
                             raise ValueError("findings.web_verdict applies only to web findings")
                         if not any(event["tool"] == "findings.web_test" and event["evidence_id"] == arguments["test_evidence_id"] for event in events):
@@ -938,7 +990,7 @@ def run_agent(
                         test_result = read_evidence(store.path, arguments["test_evidence_id"])["data"]["result"]
                         result = web_verdict(item, arguments, test_result)
                         if arguments["interpretation"] != "inconclusive" and not skip_local_reviews:
-                            deadline = ceiling
+                            deadline = min(ceiling, budget)
                             result["review_evidence_id"] = ensure_web_review(
                                 item, arguments, test_result, store.path,
                                 record_result=lambda reviewed: record_tool({"tool": "security.review", "arguments": {"model": "qwen", "finding_id": item["id"], "phase": reviewed["finding_review"]["phase"]}}, reviewed, step + 1),
@@ -958,7 +1010,7 @@ def run_agent(
                         test_result = read_evidence(store.path, arguments["test_evidence_id"])["data"]["result"]
                         result = verdict(item, arguments, test_result)
                         if arguments["interpretation"] != "inconclusive" and not skip_local_reviews:
-                            deadline = ceiling
+                            deadline = min(ceiling, budget)
                             result["review_evidence_id"] = ensure_review(
                                 item, arguments, test_result, workspace, store.path,
                                 record_result=lambda reviewed: record_tool({"tool": "security.review", "arguments": {"model": "qwen", "finding_id": item["id"], "phase": reviewed["finding_review"]["phase"]}}, reviewed, step + 1),
@@ -1140,6 +1192,14 @@ def run_agent(
                 "finding_verification": queue(findings, limit=0),
                 "verification_groups": {name: [item["id"] for item in items] for name, items in groups.items()},
             }
+            verification_index = None
+            try:
+                from argo.finding_scripts import build_verification
+                verification_index = build_verification(store.path, findings, store.run_id)
+            except Exception as exc:
+                gaps.append(f"Finding re-verification scripts were not generated: {exc}")
+            if verification_index is not None:
+                report["verification"] = verification_index
             write_private(store.path / "report.json", json.dumps(clean(report), indent=2) + "\n")
             lines = ["# Argo isolated agent", "", "Status: " + status, "", summary, ""]
             if skip_local_reviews:
@@ -1167,6 +1227,11 @@ def run_agent(
                 lines.append("")
             lines += ["## Tool evidence", ""]
             lines += [f"- `{event['tool']}`: `{event['evidence_id']}` (exit: {event['exit_code']})" for event in events]
+            if verification_index is not None:
+                lines += ["", "## Finding re-verification", "", "Scripts in `verification/` re-run the locked probes of each finding against the live target (CONFIRMED / REFUTED / INCONCLUSIVE, exit 0/1/2; authenticated roles need `ARGO_VERIFY_<ROLE>_TOKEN`).", ""]
+                for entry in verification_index["findings"]:
+                    lines.append(f"- `{entry['finding_id']}` {entry['title']} ({entry['status']} / {entry['severity']}): " + (f"`{entry['script']}`" if entry["verifiable"] else f"not verifiable - {entry['reason']}"))
+                lines.append("")
             lines += ["", "## Artifacts", "", "Files were changed directly in the mounted project: " + str(project) if project else "Disposable workspace; original projects were not changed.", "Code snapshot: `code/`. Changes: `changes.diff`.", "", "Security reviews are hypotheses. Test results apply only to the executed tests; generated tests are not independent proof of security.", ""]
             write_private(store.path / "report.md", "\n".join(lines) + "\n")
             store.set("status", status)

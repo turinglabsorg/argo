@@ -44,11 +44,12 @@ def clean_url(value):
 
 
 class WebSession:
-    def __init__(self, engagement, store, check=lambda: None):
+    def __init__(self, engagement, store, check=lambda: None, origin_limit=None):
         self.engagement = engagement
         self.store = store
         self.check = check
-        self.broker = HTTPBroker(engagement, check)
+        self.origin_limit = origin_limit
+        self.broker = HTTPBroker(engagement, check, allowed_origin=origin_limit)
 
     @property
     def requests_used(self):
@@ -57,6 +58,10 @@ class WebSession:
     def request(self, url, method="GET"):
         self.check()
         check_authorization(self.engagement)
+        if self.origin_limit is not None:
+            parsed = urlsplit(clean_url(url))
+            if origin(f"{parsed.scheme}://{parsed.netloc}") != self.origin_limit:
+                raise ScopeError("Origin is outside this block's authorized origin " + self.origin_limit)
         self.broker.deadline = time.monotonic() + self.engagement.limits.max_tool_seconds
         response = self.broker.request(clean_url(url), method=method)
         body = response["body"]
@@ -88,6 +93,8 @@ class WebSession:
         base = origin(f"{start_parts.scheme}://{start_parts.netloc}")
         if base not in self.engagement.scope.web_origins:
             raise ScopeError("HTTP origin is outside the authorized scope")
+        if self.origin_limit is not None and base != self.origin_limit:
+            raise ScopeError("Origin is outside this block's authorized origin " + self.origin_limit)
         check_path(start_parts.path or "/", self.engagement.scope.excluded_path_prefixes)
         queue, seen = [(start, 0)], {start}
         pages, not_followed, truncated = [], [], False

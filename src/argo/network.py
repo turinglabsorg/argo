@@ -51,8 +51,13 @@ class PinnedHTTPS(PinnedHTTP):
 
 
 class HTTPBroker:
-    def __init__(self, engagement: Engagement, check=lambda: None):
+    def __init__(self, engagement: Engagement, check=lambda: None, allowed_origin=None):
+        if allowed_origin is not None:
+            allowed_origin = origin(allowed_origin)
+        if allowed_origin is not None and allowed_origin not in engagement.scope.web_origins:
+            raise ScopeError("Block origin is outside the authorized scope")
         self.engagement = engagement
+        self.allowed_origin = allowed_origin
         self.check = check
         self.requests = 0
         self.last = {}
@@ -90,6 +95,8 @@ class HTTPBroker:
         endpoint = origin(f"{parsed.scheme}://{parsed.netloc}")
         if endpoint not in self.engagement.scope.web_origins:
             raise ScopeError("HTTP origin is outside the authorized scope")
+        if self.allowed_origin is not None and endpoint != self.allowed_origin:
+            raise ScopeError("Origin is outside this block's authorized origin " + self.allowed_origin)
         applied = extra_headers if extra_headers is not None and (header_origin is None or endpoint == header_origin) else None
         if parsed.username is not None or parsed.password is not None or parsed.fragment:
             raise ScopeError("Request credentials, fragments, or method are not permitted")
