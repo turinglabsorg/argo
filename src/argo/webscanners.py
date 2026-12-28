@@ -15,6 +15,7 @@ import ipaddress
 import json
 import math
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -27,7 +28,7 @@ from argo.evidence import redact
 from argo.sandbox import AdapterTimeoutError, command
 from argo.scope import ScopeError, check_authorization, check_path, origin
 from argo.webagent import clean_url
-from argo.webproxy import BrokerProxy
+from argo.webproxy import TRUSTSTORE_PASSWORD, BrokerProxy
 
 DATA = Path(__file__).parent / "data"
 LOCK = DATA / "scanners.lock.json"
@@ -280,7 +281,7 @@ def _start_relay(docker, tool, image, container, network_name, proxy_port):
         return None, redact(str(exc))[:200]
 
 
-def _docker_arguments(docker_bin, tool, image, container, network_name, timeout_seconds, target, proxy_host, proxy_port, templates, output_directory, zap_home):
+def _docker_arguments(docker_bin, tool, image, container, network_name, timeout_seconds, target, proxy_host, proxy_port, templates, output_directory, zap_home, ca_directory=None):
     arguments = [
         docker_bin,
         "run",
@@ -313,6 +314,7 @@ def _docker_arguments(docker_bin, tool, image, container, network_name, timeout_
             "HOME=/tmp",
             "-v",
             f"{templates}:/templates:ro",
+            *(("-v", f"{ca_directory}:/ca:ro", "-e", "SSL_CERT_FILE=/ca/ca.pem") if ca_directory else ()),
             "--entrypoint",
             "timeout",
             image,
@@ -347,21 +349,14 @@ def _docker_arguments(docker_bin, tool, image, container, network_name, timeout_
             f" -config network.connection.httpProxy.host={proxy_host}"
             f" -config network.connection.httpProxy.port={proxy_port}"
         )
-        arguments += [
-            "-v",
-            f"{zap_home}:/home/zap",
-            "-e",
-            "HOME=/tmp",
-            "-e",
-            "JAVA_TOOL_OPTIONS=-Xmx1024m",
-            "--workdir",
-            "/zap/wrk",
-            "-v",
-            f"{output_directory}:/zap/wrk",
-            "--entrypoint",
-            "timeout",
-            image,
-            str(timeout_seconds),
+        java_options = "-Xmx1024m"
+        if ca_directory:
+            java_options += (
+                " -Djavax.net.ssl.trustStore=/tmp/argo-truststore.p12"
+                " -Djavax.net.ssl.trustStoreType=PKCS12"
+                " -Djavax.net.ssl.trustStorePassword=" + TRUSTSTORE_PASSWORD
+            )
+        zap_arguments = [
             "zap-baseline.py",
             "--autooff",
             "-t",
@@ -377,6 +372,29 @@ def _docker_arguments(docker_bin, tool, image, container, network_name, timeout_
             "-z",
             zap_options,
         ]
+        arguments += [
+            "-v",
+            f"{zap_home}:/home/zap",
+            *(("-v", f"{ca_directory}:/ca:ro") if ca_directory else ()),
+            "-e",
+            "HOME=/tmp",
+            "-e",
+            f"JAVA_TOOL_OPTIONS={java_options}",
+            "--workdir",
+            "/zap/wrk",
+            "-v",
+            f"{output_directory}:/zap/wrk",
+        ]
+        if ca_directory:
+            script = (
+                "keytool -importcert -noprompt -alias argo-ca -file /ca/ca.pem "
+                f"-keystore /tmp/argo-truststore.p12 -storetype PKCS12 -storepass {TRUSTSTORE_PASSWORD} >/dev/null 2>&1 && "
+                f"exec timeout {int(timeout_seconds)} "
+                + " ".join(shlex.quote(argument) for argument in zap_arguments)
+            )
+            arguments += ["--entrypoint", "sh", image, "-c", script]
+        else:
+            arguments += ["--entrypoint", "timeout", image, str(timeout_seconds), *zap_arguments]
     return arguments
 
 
@@ -566,9 +584,21 @@ def scan_web(tool, session, url, docker="docker", templates=None, template_manif
                 proxy_host, proxy_port = relay_address, RELAY_PORT
             else:
                 proxy_host, proxy_port = gateway, proxy.port
+            ca_directory = None
+            if target.startswith("https://"):
+                try:
+                    ca_directory = proxy.tls_material()["directory"]
+                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                    gaps.append(
+                        f"{tool}: HTTPS interception material unavailable ({redact(str(exc))[:200]}); scan did not run"
+                    )
+                    return _finish(
+                        store, tool, target, image, "unavailable", template_info, gaps, findings,
+                        records, broker, before, denied,
+                    )
             arguments = _docker_arguments(
                 docker, tool, image, container, network_name, timeout_seconds, target,
-                proxy_host, proxy_port, templates_dir, output_directory, zap_home,
+                proxy_host, proxy_port, templates_dir, output_directory, zap_home, ca_directory,
             )
             try:
                 exit_code, stdout, stderr = command(arguments, timeout_seconds + 10, check)

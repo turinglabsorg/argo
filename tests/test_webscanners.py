@@ -1,7 +1,12 @@
 import hashlib
 import http.client
 import json
+import os
+import shutil
+import ssl
 import stat
+import subprocess
+import tempfile
 import threading
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,8 +31,36 @@ from argo.webscanners import (
 )
 
 
+def _fixture_certificates(directory):
+    ca_key = os.path.join(directory, "ca.key")
+    ca = os.path.join(directory, "ca.pem")
+    key = os.path.join(directory, "leaf.key")
+    csr = os.path.join(directory, "leaf.csr")
+    cert = os.path.join(directory, "leaf.pem")
+    config = os.path.join(directory, "openssl.cnf")
+    with open(config, "w", encoding="ascii") as handle:
+        handle.write(
+            "[req]\ndistinguished_name=dn\n[dn]\n[v3_ca]\n"
+            "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n"
+            "[v3_leaf]\nbasicConstraints=critical,CA:FALSE\n"
+            "keyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n"
+            "subjectAltName=IP:127.0.0.1\n"
+        )
+    commands = [
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", ca_key, "-out", ca,
+         "-days", "2", "-sha256", "-subj", "/CN=Fixture CA", "-config", config, "-extensions", "v3_ca"],
+        ["openssl", "req", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", csr,
+         "-subj", "/CN=127.0.0.1", "-config", config],
+        ["openssl", "x509", "-req", "-in", csr, "-CA", ca, "-CAkey", ca_key, "-CAcreateserial",
+         "-out", cert, "-days", "2", "-sha256", "-extfile", config, "-extensions", "v3_leaf"],
+    ]
+    for command in commands:
+        subprocess.run(command, check=True, capture_output=True, timeout=30)
+    return ca, cert, key
+
+
 @contextmanager
-def target():
+def target(tls=False):
     class Handler(BaseHTTPRequestHandler):
         def send(self, body, status=200, mime="text/plain", headers=None):
             payload = body.encode()
@@ -70,14 +103,32 @@ def target():
             pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+    directory = tempfile.mkdtemp(prefix="argo-fixture-tls-")
+    previous = os.environ.get("SSL_CERT_FILE")
     try:
-        yield f"http://127.0.0.1:{server.server_port}"
+        if tls:
+            if shutil.which("openssl") is None:
+                pytest.skip("openssl is unavailable")
+            ca, cert, key = _fixture_certificates(directory)
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(cert, key)
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+            os.environ["SSL_CERT_FILE"] = ca
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        scheme = "https" if tls else "http"
+        try:
+            yield f"{scheme}://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
     finally:
-        server.shutdown()
-        server.server_close()
-        thread.join()
+        if previous is None:
+            os.environ.pop("SSL_CERT_FILE", None)
+        else:
+            os.environ["SSL_CERT_FILE"] = previous
+        shutil.rmtree(directory, ignore_errors=True)
 
 
 def engage(endpoint, validate=True, budget=50, seconds=60, excluded=("/logout", "/payments")):
@@ -160,7 +211,7 @@ def test_proxy_allows_only_brokered_in_scope_requests(tmp_path):
                 ("GET", "http://127.0.0.1:9/x", 403),
                 ("POST", endpoint + "/", 405),
                 ("DELETE", endpoint + "/", 405),
-                ("CONNECT", "example.com:443", 501),
+                ("CONNECT", "example.com:443", 403),
                 ("GET", "relative/path", 403),
             ):
                 connection = http.client.HTTPConnection(proxy.host, proxy.port, timeout=10)
@@ -177,7 +228,7 @@ def test_proxy_allows_only_brokered_in_scope_requests(tmp_path):
             assert broker.requests == 2
             assert proxy.denied_count == 6
             assert any("outside the authorized scope" in item["reason"] for item in proxy.denied)
-            assert any("CONNECT" in item["reason"] for item in proxy.denied)
+            assert any("HTTPS origin is outside the authorized scope" in item["reason"] for item in proxy.denied)
         finally:
             proxy.stop()
 
@@ -199,6 +250,47 @@ def test_proxy_enforces_request_budget_and_counts(tmp_path):
             assert b"budget exhausted" in response.read()
             connection.close()
             assert broker.requests == 1 and proxy.denied_count == 1
+        finally:
+            proxy.stop()
+
+
+def test_proxy_terminates_https_for_approved_origin(tmp_path):
+    with target(tls=True) as endpoint:
+        session = make_session(tmp_path, endpoint)
+        broker = HTTPBroker(session.engagement)
+        proxy = BrokerProxy(broker).start()
+        try:
+            material = proxy.tls_material()
+            context = ssl.create_default_context(cafile=material["ca"])
+            connection = http.client.HTTPSConnection(proxy.host, proxy.port, timeout=10, context=context)
+            connection.set_tunnel("127.0.0.1", int(endpoint.rsplit(":", 1)[1]))
+            connection.request("GET", "/deep")
+            response = connection.getresponse()
+            assert response.status == 200 and response.read() == b"deep leaf"
+            connection.close()
+            connection = http.client.HTTPSConnection(proxy.host, proxy.port, timeout=10, context=context)
+            connection.set_tunnel("127.0.0.1", int(endpoint.rsplit(":", 1)[1]))
+            connection.request("GET", "/logout")
+            response = connection.getresponse()
+            assert response.status == 403
+            response.read()
+            connection.close()
+            connection = http.client.HTTPSConnection(proxy.host, proxy.port, timeout=10, context=context)
+            connection.set_tunnel("127.0.0.1", int(endpoint.rsplit(":", 1)[1]))
+            connection.request("POST", "/deep")
+            response = connection.getresponse()
+            assert response.status == 405
+            response.read()
+            connection.close()
+            connection = http.client.HTTPConnection(proxy.host, proxy.port, timeout=10)
+            connection.request("CONNECT", "127.0.0.1:9")
+            response = connection.getresponse()
+            assert response.status == 403
+            response.read()
+            connection.close()
+            assert broker.requests == 1
+            assert any("excluded" in item["reason"] for item in proxy.denied)
+            assert any(item["method"] == "CONNECT" for item in proxy.denied)
         finally:
             proxy.stop()
 
@@ -396,6 +488,28 @@ def test_live_zap_baseline_exits_only_through_broker(tmp_path):
         assert all(item["path"].startswith(endpoint) for item in result["findings"])
         stored = read_evidence(session.store.path, result["evidence_id"])
         assert stored["data"]["tool"] == "zap" and stored["data"]["status"] == "completed"
+
+
+@pytest.mark.live
+def test_live_nuclei_scan_reaches_https_target_through_broker(tmp_path):
+    with target(tls=True) as endpoint:
+        directory, manifest = template_fixture(tmp_path)
+        session = make_session(tmp_path, endpoint, seconds=60)
+        result = scan_web("nuclei", session, endpoint + "/", templates=directory, template_manifest=manifest)
+        assert result["status"] == "completed", result["gaps"]
+        assert result["scan_requests"] >= 1
+        assert any(item["rule"] == "nuclei.argo-fixture-leaf" and item["path"].endswith("/deep")
+                   for item in result["findings"])
+
+
+@pytest.mark.live
+def test_live_zap_baseline_reaches_https_target_through_broker(tmp_path):
+    with target(tls=True) as endpoint:
+        session = make_session(tmp_path, endpoint, seconds=300)
+        result = scan_web("zap", session, endpoint + "/")
+        assert result["status"] == "completed", result["gaps"]
+        assert result["scan_requests"] >= 1
+        assert all(item["path"].startswith(endpoint) for item in result["findings"])
 
 
 def test_scanner_proxy_uses_relay_on_docker_desktop(monkeypatch):
