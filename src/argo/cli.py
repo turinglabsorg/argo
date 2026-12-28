@@ -16,6 +16,7 @@ from argo.mcp import MCPClient, default_profile, load_profile
 from argo.scope import ScopeError, authorize, digest, load, normalize, save
 from argo.services import CYBER_MODELS, DEFAULT_STATE, demo, doctor, run_path
 from argo.tui import ArgoApp
+from argo.workspace import local_run_directory
 
 
 def main():
@@ -34,7 +35,7 @@ def main():
     inputs.add_argument("--import", dest="source", type=Path, help="Copy sanitized project sources; originals stay outside the worker")
     inputs.add_argument("--continue", dest="previous", help="Continue the verified workspace of a saved run")
     inputs.add_argument("--project", type=Path, help="Mount this directory read/write (default: current directory)")
-    inputs.add_argument("--isolated", action="store_true", help="Use a disposable workspace without a project mount")
+    inputs.add_argument("--isolated", action="store_true", help="Work in a local untracked workspace under .argo/<project>/<run> instead of mounting a project")
     sub.add_argument("--no-mcp", action="store_true")
     sub.add_argument("--skip-local-reviews", action="store_true", help="Skip local specialists and Qwen approval for this run; retain all runtime test gates")
     sub.add_argument("--audit", action="store_true", help="Findings and report only; dedicated tests allowed, production source is read-only")
@@ -95,9 +96,10 @@ def main():
             apply(resolve())
             output = doctor()
         elif args.command == "agent":
+            engagement = load(args.engagement) if args.engagement else None
             options = {
                 "use_mcp": not args.no_mcp,
-                "engagement": load(args.engagement) if args.engagement else None,
+                "engagement": engagement,
                 "profile": load_profile(args.mcp_profile) if args.mcp_profile else None,
                 "max_steps": args.max_steps,
                 "test_database": args.test_database,
@@ -110,8 +112,14 @@ def main():
             if args.planner:
                 options["planner"] = args.planner
             seed = import_sources(args.source) if args.source else (restore(run_path(args.state_dir, args.previous)) if args.previous else {})
-            project = None if args.source or args.previous or args.isolated else (args.project or Path.cwd())
-            output = run_agent(args.task, args.state_dir, seed=seed, project=project, **options)
+            if args.isolated or (engagement is not None and not (args.project or args.source or args.previous)):
+                root = args.state_dir if args.state_dir != DEFAULT_STATE else Path.cwd() / ".argo"
+                label = engagement.id if engagement else Path.cwd().name
+                state_root, run_id, project = local_run_directory(root, label)
+            else:
+                state_root, run_id = args.state_dir, None
+                project = None if args.source or args.previous else (args.project or Path.cwd())
+            output = run_agent(args.task, state_root, seed=seed, project=project, run_id=run_id, **options)
         elif args.command == "mcp-tools":
             client = MCPClient(load_profile(args.profile) if args.profile else default_profile())
             output = {"server": client.profile.name, "tools": client.discover()}
