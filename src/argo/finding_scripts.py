@@ -100,14 +100,30 @@ def request(probe):
         req.add_header("Authorization", "Bearer " + token)
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT) as response:
-            return response.status, response.read().decode("utf-8", "replace")
+            headers = {k.lower(): v for k, v in response.headers.items()}
+            return response.status, headers, response.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
-        return exc.code, exc.read().decode("utf-8", "replace")
+        headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+        return exc.code, headers, exc.read().decode("utf-8", "replace")
     except (OSError, ValueError) as exc:
-        return None, str(exc)
+        return None, {}, str(exc)
 
 
-def outcome(probe, status, body):
+def header_failures(probe, headers):
+    failures = []
+    for name in probe.get("required_headers", ()):
+        if name not in headers:
+            failures.append("missing:" + name)
+    for name in probe.get("forbidden_headers", ()):
+        if name in headers:
+            failures.append("present:" + name)
+    for rule in probe.get("forbidden_header_values", ()):
+        if rule["contains"].lower() in str(headers.get(rule["name"], "")).lower():
+            failures.append("value:" + rule["name"])
+    return failures
+
+
+def outcome(probe, status, headers, body):
     if status is None:
         return "error"
     observed = status_class(status)
@@ -116,7 +132,10 @@ def outcome(probe, status, body):
             if probe.get("forbidden_fields"):
                 present = json_fields(body)
                 leaked = [name for name in probe["forbidden_fields"] if present is not None and name in present]
-                return "assertion_failed" if leaked else "passed"
+                if leaked:
+                    return "assertion_failed"
+            if header_failures(probe, headers):
+                return "assertion_failed"
             return "passed"
         return "assertion_failed" if observed == "denied" else "error"
     return "passed" if observed == "denied" else ("assertion_failed" if observed == "allowed" else "error")
@@ -126,9 +145,13 @@ def main():
     results = {}
     for role in ("positive_control", "negative_control", "regression"):
         probe = PROBES[role]
-        status, body = request(probe)
-        results[role] = {"probe": probe, "status": status, "outcome": outcome(probe, status, body)}
-        print(f"{role}: {probe['method']} {probe['url']} as {probe['role']} expect {probe['expect']} -> {status} ({results[role]['outcome']})")
+        status, headers, body = request(probe)
+        results[role] = {
+            "probe": probe, "status": status, "outcome": outcome(probe, status, headers, body),
+            "header_failures": header_failures(probe, headers),
+        }
+        detail = (" " + ",".join(results[role]["header_failures"])) if results[role]["header_failures"] else ""
+        print(f"{role}: {probe['method']} {probe['url']} as {probe['role']} expect {probe['expect']} -> {status} ({results[role]['outcome']}{detail})")
     controls_ok = all(results[role]["outcome"] == "passed" for role in ("positive_control", "negative_control"))
     if not controls_ok:
         print("INCONCLUSIVE: a control probe did not pass; the target or credentials changed, re-run the original engagement.")
