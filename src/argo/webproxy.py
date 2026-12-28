@@ -52,6 +52,9 @@ class _TLSMaterial:
         self.public = os.path.join(self.root, "public")
         os.makedirs(self.private, mode=0o700)
         os.makedirs(self.public, mode=0o755)
+        os.chmod(self.root, 0o755)
+        os.chmod(self.private, 0o700)
+        os.chmod(self.public, 0o755)
         self.ca_cert = os.path.join(self.public, "ca.pem")
         self._ca_key = os.path.join(self.private, "ca.key")
         self._hosts = {}
