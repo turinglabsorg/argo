@@ -1,7 +1,8 @@
 """Local HTTP proxy that carries scanner traffic through HTTPBroker.
 
-Scanners run in a container attached only to an internal bridge network whose
-gateway is this proxy. Every request the scanner makes is an HTTP proxy request
+Scanners run in a container attached only to an internal bridge network; on
+Linux the proxy binds that bridge's gateway, on Docker Desktop a relay container
+forwards to its loopback listener. Every request the scanner makes is an HTTP proxy request
 that HTTPBroker validates against origin scope, excluded paths, permitted methods,
 pinned addresses and the aggregate request budget before opening a connection.
 """
