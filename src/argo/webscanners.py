@@ -664,10 +664,10 @@ def scan_web(tool, session, url, docker="docker", templates=None, template_manif
                         findings = deduplicate(normalize_zap(report))
                         status = "completed"
                     except (OSError, ValueError) as exc:
-                        detail = " | ".join(
-                            line.strip() for line in (stderr or stdout).splitlines()[-4:] if line.strip()
+                        detail = (
+                            f"exit {exit_code} stdout[{(stdout or '')[-350:]}] stderr[{(stderr or '')[-350:]}]"
                         )
-                        detail = redact(detail)[:400]
+                        detail = redact(detail)[:800]
                         try:
                             log_tail = _reason((Path(output_directory) / "zap.out").read_bytes()[-2000:])
                             if log_tail:
