@@ -16,10 +16,14 @@ def _make_store(tmp_path):
     return store
 
 
-def _serve(mapping):
+def _serve(mapping, headers=None):
+    headers = headers or {}
+
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             self.send_response(mapping.get(self.path, 404))
+            for name, value in headers.get(self.path, {}).items():
+                self.send_header(name, value)
             self.end_headers()
         def log_message(self, *args):
             pass
@@ -74,3 +78,37 @@ def test_unverifiable_finding_gets_honest_script(tmp_path):
     proc = subprocess.run([sys.executable, str(run_dir / "verification" / ("verify_" + "c" * 16 + ".py"))], capture_output=True, text=True)
     assert proc.returncode == 2 and "no findings.web_test" in proc.stdout
     assert json.loads((run_dir / "verification" / "index.json").read_text())["findings"][0]["finding_id"] == "c" * 16
+
+
+def test_generated_script_checks_header_assertions(tmp_path):
+    vulnerable = _serve({"/me": 200, "/denied": 403, "/victim": 200})
+    try:
+        port = vulnerable.server_address[1]
+        store = _make_store(tmp_path)
+        probes = {
+            "positive_control": {"role": "anonymous", "method": "GET", "url": f"http://127.0.0.1:{port}/me", "expect": "allowed"},
+            "negative_control": {"role": "anonymous", "method": "GET", "url": f"http://127.0.0.1:{port}/denied", "expect": "denied"},
+            "regression": {"role": "anonymous", "method": "GET", "url": f"http://127.0.0.1:{port}/victim", "expect": "allowed",
+                           "required_headers": ["content-security-policy"]},
+        }
+        evidence_id = store.add("agent_tool", {"tool": "findings.web_test", "result": {"probes": probes}})
+        store.close()
+        finding = {"id": "d" * 16, "asset": f"http://127.0.0.1:{port}/victim", "rule": "zap.missing-csp",
+                   "title": "Missing Content-Security-Policy", "severity": "medium", "status": "confirmed",
+                   "verification": {"state": "reproduced", "test_evidence_id": evidence_id, "tests": {r: r for r in ROLES}}}
+        index = build_verification(store.path, [finding], store.run_id)
+        script = store.path / "verification" / Path(index["findings"][0]["script"]).name
+        proc = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=30)
+        assert proc.returncode == 1 and "CONFIRMED" in proc.stdout and "missing:content-security-policy" in proc.stdout
+        secure = _serve({"/me": 200, "/denied": 403, "/victim": 200},
+                        {"/victim": {"Content-Security-Policy": "default-src 'none'"}})
+        try:
+            port2 = secure.server_address[1]
+            script2 = store.path / "verification" / "verify_secure_csp.py"
+            script2.write_text(script.read_text().replace(str(port), str(port2)))
+            proc = subprocess.run([sys.executable, str(script2)], capture_output=True, text=True, timeout=30)
+            assert proc.returncode == 0 and "REFUTED" in proc.stdout
+        finally:
+            secure.shutdown()
+    finally:
+        vulnerable.shutdown()

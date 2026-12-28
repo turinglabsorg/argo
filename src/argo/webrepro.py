@@ -36,11 +36,17 @@ from argo.finding_review import (
 )
 from argo.finding_validation import ROLES, TEXT, contract, state
 from argo.model_activity import review_text
+from argo.network import EVIDENCE_HEADERS
 from argo.review_payload import review_payload
 from argo.scope import ScopeError, check_authorization, check_path, origin
 from argo.webagent import clean_url
 from argo.webprobe import fetch, is_web_finding, json_fields, status_class
 
+HEADER_NAMES = {
+    "type": "array",
+    "items": {"type": "string", "pattern": "^[a-z0-9-]{1,64}$"},
+    "maxItems": 10, "uniqueItems": True,
+}
 PROBE = {
     "type": "object",
     "properties": {
@@ -51,6 +57,21 @@ PROBE = {
         "forbidden_fields": {
             "type": "array", "items": {"type": "string", "pattern": "^[a-z_][a-z0-9_]{0,63}$"},
             "maxItems": 10, "uniqueItems": True,
+        },
+        "required_headers": HEADER_NAMES,
+        "forbidden_headers": HEADER_NAMES,
+        "forbidden_header_values": {
+            "type": "array",
+            "maxItems": 10,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "pattern": "^[a-z0-9-]{1,64}$"},
+                    "contains": {"type": "string", "minLength": 1, "maxLength": 128},
+                },
+                "required": ["name", "contains"],
+                "additionalProperties": False,
+            },
         },
     },
     "required": ["role", "method", "url", "expect"],
@@ -86,7 +107,10 @@ example the owner reading their own object), negative_control (denial works, for
 missing-object request refused) and regression (asserts EXPECTED secure behavior for the suspect access,
 such as the other role being denied or the response omitting forbidden fields). Each probe names role
 ("anonymous" or a role bound to a Hush credential for that origin), method, url, expect (allowed|denied)
-and optional forbidden_fields for allowed probes. Probes leave through the engagement broker, consume its
+and optional forbidden_fields, required_headers, forbidden_headers or forbidden_header_values for allowed
+probes (header assertions only see the broker's recorded security headers such as content-security-policy,
+strict-transport-security and cache-control, so header findings are confirmed or refuted by the response
+headers the probe observed). Probes leave through the engagement broker, consume its
 request budget and are recorded as evidence; never include secrets or credentials in a URL.
 Inspect the observed statuses and fields, then call findings.web_verdict with the exact latest
 test evidence ID and the interpretation the probes support: reproduced (controls passed, regression
@@ -102,11 +126,17 @@ def _canonical(value):
 
 
 def _probe_text(role, probe):
+    parts = [f"{probe['method']} {probe['url']} as {probe['role']} expect {probe['expect']}"]
     fields = probe.get("forbidden_fields") or []
-    return (
-        f"{probe['method']} {probe['url']} as {probe['role']} expect {probe['expect']}"
-        + (f" without {','.join(fields)}" if fields else "")
-    )
+    if fields:
+        parts.append("without " + ",".join(fields))
+    if probe.get("required_headers"):
+        parts.append("requires headers " + ",".join(probe["required_headers"]))
+    if probe.get("forbidden_headers"):
+        parts.append("forbids headers " + ",".join(probe["forbidden_headers"]))
+    for rule in probe.get("forbidden_header_values", ()):
+        parts.append(f"header {rule['name']} excludes {rule['contains']!r}")
+    return "; ".join(parts)
 
 
 def _validate_probe(engagement, role, probe):
@@ -137,11 +167,45 @@ def _validate_probe(engagement, role, probe):
     fields = probe.get("forbidden_fields") or []
     if expect == "denied" and fields:
         raise ValueError("Probe " + role + " cannot forbid fields on a denied expectation")
+    required_headers = probe.get("required_headers") or []
+    forbidden_headers = probe.get("forbidden_headers") or []
+    forbidden_values = probe.get("forbidden_header_values") or []
+    for name in [*required_headers, *forbidden_headers, *(item.get("name") for item in forbidden_values)]:
+        if name not in EVIDENCE_HEADERS:
+            raise ValueError("Probe " + role + " asserts header " + str(name) + " that the broker does not record")
+    if expect == "denied" and (required_headers or forbidden_headers or forbidden_values):
+        raise ValueError("Probe " + role + " cannot assert headers on a denied expectation")
+    if set(required_headers) & set(forbidden_headers):
+        raise ValueError("Probe " + role + " both requires and forbids the same header")
     normalized = {
         "role": probe["role"], "method": method, "url": target, "expect": expect,
         "forbidden_fields": sorted(set(fields)),
     }
+    if required_headers:
+        normalized["required_headers"] = sorted(set(required_headers))
+    if forbidden_headers:
+        normalized["forbidden_headers"] = sorted(set(forbidden_headers))
+    if forbidden_values:
+        normalized["forbidden_header_values"] = sorted(
+            ({"name": item["name"], "contains": item["contains"]} for item in forbidden_values),
+            key=lambda item: (item["name"], item["contains"]),
+        )
     return normalized
+
+
+def header_failures(probe, headers):
+    headers = headers or {}
+    failures = []
+    for name in probe.get("required_headers", ()):
+        if name not in headers:
+            failures.append("missing:" + name)
+    for name in probe.get("forbidden_headers", ()):
+        if name in headers:
+            failures.append("present:" + name)
+    for rule in probe.get("forbidden_header_values", ()):
+        if rule["contains"].lower() in str(headers.get(rule["name"], "")).lower():
+            failures.append("value:" + rule["name"])
+    return failures
 
 
 def _outcome(probe, response):
@@ -153,7 +217,10 @@ def _outcome(probe, response):
             if probe["forbidden_fields"]:
                 present = json_fields(response["body"], response["body_truncated"])
                 leaked = [name for name in probe["forbidden_fields"] if present is not None and name in present]
-                return "assertion_failed" if leaked else "passed"
+                if leaked:
+                    return "assertion_failed"
+            if header_failures(probe, response.get("headers")):
+                return "assertion_failed"
             return "passed"
         return "assertion_failed" if observed == "denied" else "error"
     return "passed" if observed == "denied" else ("assertion_failed" if observed == "allowed" else "error")
@@ -186,10 +253,19 @@ def run_web_probes(session, item, arguments):
         if response and probe["expect"] == "allowed" and probe["forbidden_fields"]:
             present = json_fields(response["body"], response["body_truncated"])
             leaked = [name for name in probe["forbidden_fields"] if present is not None and name in present]
+        asserted = sorted(
+            set(probe.get("required_headers", ())) | set(probe.get("forbidden_headers", ()))
+            | {rule["name"] for rule in probe.get("forbidden_header_values", ())}
+        )
+        observed_headers = {
+            name: response["headers"].get(name) for name in asserted
+        } if response and asserted else {}
+        failed_headers = header_failures(probe, response["headers"]) if response else []
         observation = {
             "finding_id": item["id"], "case": role, "probe": probe, "status": status,
             "observed": status_class(status) if status is not None else None,
-            "error": error, "fields": leaked,
+            "error": error, "fields": leaked, "header_failures": failed_headers,
+            "observed_headers": observed_headers,
         }
         if response:
             observation.update(

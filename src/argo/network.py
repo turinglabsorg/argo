@@ -18,6 +18,7 @@ REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 TRANSIENT_STATUSES = {502, 503, 504}
 PERMITTED_METHODS = {"GET", "HEAD", "OPTIONS"}
 EVIDENCE_HEADERS = {
+    "cache-control",
     "content-type",
     "content-length",
     "content-security-policy",

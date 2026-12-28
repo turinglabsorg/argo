@@ -296,3 +296,74 @@ def test_scripted_web_engagement_gate_and_report_separation(tmp_path, monkeypatc
             content = file.read_bytes()
             for token in tokens:
                 assert token.encode() not in content
+
+
+def test_header_assertion_probes_decide_a_header_finding(tmp_path, broker_hush):
+    from argo.lab import lab_server
+
+    def run(fixed):
+        with lab_server(fixed=fixed) as endpoint_url:
+            engagement = matrix_engagement(endpoint_url)
+            store = EvidenceStore(tmp_path / ("hdr-" + str(fixed)), engagement.id, "a" * 64, 10)
+            session = WebSession(engagement, store)
+            item = {
+                "id": "e" * 32, "rule": "zap.missing-csp", "asset": endpoint_url + "/",
+                "title": "Missing Content-Security-Policy", "severity": "medium",
+                "status": "suspected", "verification": {},
+            }
+            arguments = {
+                "finding_id": item["id"], "hypothesis": "HTML response lacks CSP",
+                "expected_secure_behavior": "HTML response carries a Content-Security-Policy header",
+                "probes": {
+                    "positive_control": {"role": "anonymous", "method": "GET", "url": endpoint_url + "/", "expect": "allowed"},
+                    "negative_control": {"role": "anonymous", "method": "GET", "url": endpoint_url + "/missing", "expect": "denied"},
+                    "regression": {
+                        "role": "anonymous", "method": "GET", "url": endpoint_url + "/", "expect": "allowed",
+                        "required_headers": ["content-security-policy"],
+                    },
+                },
+            }
+            result = run_web_probes(session, item, arguments)
+            store.close()
+            return result
+
+    vulnerable = run(False)
+    assert vulnerable["cases"]["positive_control"]["outcome"] == "passed"
+    assert vulnerable["cases"]["negative_control"]["outcome"] == "passed"
+    assert vulnerable["cases"]["regression"]["outcome"] == "assertion_failed"
+    assert vulnerable["probes"]["regression"]["required_headers"] == ["content-security-policy"]
+    secure = run(True)
+    assert secure["cases"]["regression"]["outcome"] == "passed"
+
+
+def test_probe_header_assertions_must_be_recorded_headers(tmp_path, broker_hush):
+    endpoint_url = "http://127.0.0.1:9"
+    engagement = matrix_engagement(endpoint_url)
+    store = EvidenceStore(tmp_path / "hdr", engagement.id, "a" * 64, 5)
+    session = WebSession(engagement, store)
+    item = {"id": "f" * 32, "rule": "zap.missing-header", "asset": endpoint_url + "/", "title": "Header finding",
+            "severity": "low", "status": "suspected", "verification": {}}
+
+    def probes(overrides):
+        base = {
+            "positive_control": {"role": "anonymous", "method": "GET", "url": endpoint_url + "/", "expect": "allowed"},
+            "negative_control": {"role": "anonymous", "method": "GET", "url": endpoint_url + "/missing", "expect": "denied"},
+            "regression": {"role": "anonymous", "method": "GET", "url": endpoint_url + "/", "expect": "allowed"},
+        }
+        base["regression"].update(overrides)
+        return {"finding_id": item["id"], "hypothesis": "h", "expected_secure_behavior": "e", "probes": base}
+
+    for overrides, message in (
+        ({"required_headers": ["x-powered-by"]}, "does not record"),
+        ({"required_headers": ["content-security-policy"], "forbidden_headers": ["content-security-policy"]}, "both requires and forbids"),
+        ({"forbidden_header_values": [{"name": "server", "contains": "x"}]}, "cannot assert headers"),
+    ):
+        if "forbidden_header_values" in overrides:
+            arguments = probes({})
+            arguments["probes"]["negative_control"].update(overrides)
+            with pytest.raises(ValueError, match=message):
+                run_web_probes(session, item, arguments)
+        else:
+            with pytest.raises(ValueError, match=message):
+                run_web_probes(session, item, probes(overrides))
+    store.close()
