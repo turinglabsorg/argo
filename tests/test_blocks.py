@@ -76,6 +76,12 @@ def test_run_agent_validates_block_options(tmp_path):
         run_agent("Check", tmp_path, phase="all", verify_limit=2, use_mcp=False)
     with pytest.raises(ValueError, match="between 1 and 50"):
         run_agent("Check", tmp_path, phase="verify", carried_findings=[PENDING], verify_limit=0, use_mcp=False)
+    with pytest.raises(ValueError, match="scan blocks"):
+        run_agent("Check", tmp_path, phase="matrix", nuclei_subset="http/exposures",
+                  engagement=engagement, use_mcp=False)
+    with pytest.raises(ValueError, match="template subdirectory"):
+        run_agent("Check", tmp_path, phase="scan", nuclei_subset="../etc",
+                  engagement=engagement, use_mcp=False)
 
 
 def test_origin_filter_refuses_other_authorized_origins_before_any_request(tmp_path):
@@ -113,6 +119,24 @@ def test_cli_findings_from_and_origin_are_passed_to_the_run(tmp_path, monkeypatc
     assert [item["id"] for item in captured["carried_findings"]] == [PENDING["id"]]
     assert captured["phase"] == "verify"
     assert captured["verify_limit"] is None
+
+
+def test_cli_nuclei_subset_is_passed_to_the_run(tmp_path, monkeypatch):
+    captured = {}
+
+    def run(task, root, **options):
+        captured.update(options, root=root)
+        return {"status": "complete"}
+
+    monkeypatch.setattr("argo.cli.run_agent", run)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", [
+        "argo", "--state-dir", str(tmp_path / "runs"), "agent", "Scan exposures block",
+        "--phase", "scan", "--nuclei-subset", "http/exposures", "--no-mcp",
+    ])
+    assert main() == 0
+    assert captured["nuclei_subset"] == "http/exposures"
+    assert captured["phase"] == "scan"
 
 
 @pytest.mark.live
