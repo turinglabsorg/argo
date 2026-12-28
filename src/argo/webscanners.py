@@ -109,6 +109,21 @@ def _exec(arguments, timeout):
     return result.returncode, result.stdout.decode(errors="replace"), result.stderr.decode(errors="replace")
 
 
+def _start_proxy(broker, gateway):
+    """Bind the scanner proxy where the host can reach it.
+
+    On a Linux Docker engine the bridge gateway address belongs to the host and
+    is bindable. Docker Desktop (macOS and Windows) keeps the bridge inside its
+    VM, so that address cannot be bound here; the proxy listens on all local
+    interfaces and containers reach it through host.docker.internal instead.
+    """
+    try:
+        return BrokerProxy(broker, host=gateway, port=0).start(), gateway, []
+    except OSError:
+        proxy = BrokerProxy(broker, host="0.0.0.0", port=0).start()
+        return proxy, "host.docker.internal", ["--add-host", "host.docker.internal:host-gateway"]
+
+
 def _reason(output):
     if isinstance(output, bytes):
         output = output.decode(errors="replace")
@@ -116,7 +131,7 @@ def _reason(output):
     return redact(line)[:200]
 
 
-def _docker_arguments(docker_bin, tool, image, container, network_name, timeout_seconds, target, proxy, templates, output_directory, zap_home):
+def _docker_arguments(docker_bin, tool, image, container, network_name, timeout_seconds, target, proxy, proxy_host, host_mapping, templates, output_directory, zap_home):
     arguments = [
         docker_bin,
         "run",
@@ -141,6 +156,7 @@ def _docker_arguments(docker_bin, tool, image, container, network_name, timeout_
         "--tmpfs",
         "/tmp:rw,nosuid,nodev,size=512m",
     ]
+    arguments += host_mapping
     if tool == "nuclei":
         arguments += [
             "--user",
@@ -164,7 +180,7 @@ def _docker_arguments(docker_bin, tool, image, container, network_name, timeout_
             "-disable-update-check",
             "-no-interactsh",
             "-proxy",
-            proxy.url,
+            f"http://{proxy_host}:{proxy.port}",
             "-timeout",
             "10",
             "-retries",
@@ -180,7 +196,7 @@ def _docker_arguments(docker_bin, tool, image, container, network_name, timeout_
     else:
         zap_options = (
             f"-config network.connection.httpProxy.enabled=true"
-            f" -config network.connection.httpProxy.host={proxy.host}"
+            f" -config network.connection.httpProxy.host={proxy_host}"
             f" -config network.connection.httpProxy.port={proxy.port}"
         )
         arguments += [
@@ -386,10 +402,10 @@ def scan_web(tool, session, url, docker="docker", templates=None, template_manif
             except ValueError:
                 gaps.append(f"{tool}: scanner gateway address unavailable; scan did not run")
                 return _finish(store, tool, target, image, "unavailable", template_info, gaps, findings, records, broker, before, denied)
-            proxy = BrokerProxy(broker, host=gateway, port=0).start()
+            proxy, proxy_host, host_mapping = _start_proxy(broker, gateway)
             arguments = _docker_arguments(
-                docker, tool, image, container, network_name, timeout_seconds, target, proxy, templates_dir,
-                output_directory, zap_home,
+                docker, tool, image, container, network_name, timeout_seconds, target, proxy, proxy_host,
+                host_mapping, templates_dir, output_directory, zap_home,
             )
             try:
                 exit_code, stdout, stderr = command(arguments, timeout_seconds + 10, check)

@@ -396,3 +396,44 @@ def test_live_zap_baseline_exits_only_through_broker(tmp_path):
         assert all(item["path"].startswith(endpoint) for item in result["findings"])
         stored = read_evidence(session.store.path, result["evidence_id"])
         assert stored["data"]["tool"] == "zap" and stored["data"]["status"] == "completed"
+
+
+def test_scanner_proxy_falls_back_when_gateway_is_not_bindable(monkeypatch):
+    from argo import webscanners
+
+    attempts = []
+
+    class FakeProxy:
+        def __init__(self, broker, host="127.0.0.1", port=0):
+            attempts.append(host)
+            if host == "192.0.2.10":
+                raise OSError(49, "Can't assign requested address")
+            self.host, self.port = host, 45678
+
+        def start(self):
+            return self
+
+        @property
+        def url(self):
+            return f"http://{self.host}:{self.port}"
+
+    monkeypatch.setattr(webscanners, "BrokerProxy", FakeProxy)
+    proxy, host, mapping = webscanners._start_proxy(object(), "192.0.2.10")
+    assert attempts == ["192.0.2.10", "0.0.0.0"]
+    assert proxy.host == "0.0.0.0" and host == "host.docker.internal"
+    assert mapping == ["--add-host", "host.docker.internal:host-gateway"]
+
+    nuclei = webscanners._docker_arguments(
+        "docker", "nuclei", "img", "container", "net", 60, "http://127.0.0.1:1/",
+        proxy, host, mapping, "/templates", "/out", None,
+    )
+    assert "http://host.docker.internal:45678" in nuclei
+    assert nuclei[nuclei.index("--add-host") + 1] == "host.docker.internal:host-gateway"
+    zap = webscanners._docker_arguments(
+        "docker", "zap", "img", "container", "net", 60, "http://127.0.0.1:1/",
+        proxy, host, mapping, None, "/out", "/zaphome",
+    )
+    assert any("httpProxy.host=host.docker.internal" in argument for argument in zap)
+
+    proxy, host, mapping = webscanners._start_proxy(object(), "172.18.0.1")
+    assert proxy.host == "172.18.0.1" and host == "172.18.0.1" and mapping == []
