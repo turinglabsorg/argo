@@ -62,10 +62,22 @@ class HTTPBroker:
         return self.request(url, "GET", redirects, cors_probe)
 
     def request(
-        self, url: str, method: str = "GET", redirects: int = 3, cors_probe=False, retries: int = 1
+        self, url: str, method: str = "GET", redirects: int = 3, cors_probe=False, retries: int = 1,
+        extra_headers: dict | None = None, header_origin: str | None = None,
     ) -> dict:
         self.check()
         check_authorization(self.engagement)
+        if extra_headers is not None:
+            if not isinstance(extra_headers, dict) or not 1 <= len(extra_headers) <= 2:
+                raise ScopeError("Invalid injected headers")
+            for name, value in extra_headers.items():
+                if (
+                    name not in {"Authorization", "X-Api-Key"}
+                    or not isinstance(value, str)
+                    or not 1 <= len(value) <= 4096
+                    or any(character in value for character in "\r\n\x00")
+                ):
+                    raise ScopeError("Invalid injected headers")
         if not (self.engagement.actions.web_observe or self.engagement.actions.web_validate):
             raise ScopeError("Web actions are not enabled")
         if type(redirects) is not int or not 0 <= redirects <= MAX_REDIRECTS:
@@ -78,6 +90,7 @@ class HTTPBroker:
         endpoint = origin(f"{parsed.scheme}://{parsed.netloc}")
         if endpoint not in self.engagement.scope.web_origins:
             raise ScopeError("HTTP origin is outside the authorized scope")
+        applied = extra_headers if extra_headers is not None and (header_origin is None or endpoint == header_origin) else None
         if parsed.username is not None or parsed.password is not None or parsed.fragment:
             raise ScopeError("Request credentials, fragments, or method are not permitted")
         check_path(parsed.path or "/", self.engagement.scope.excluded_path_prefixes)
@@ -144,6 +157,7 @@ class HTTPBroker:
                     "Accept": "application/json,text/html",
                     "Accept-Encoding": "identity",
                     **({"Origin": PROBE_ORIGIN} if cors_probe else {}),
+                    **(applied or {}),
                 },
             )
             response = connection.getresponse()
@@ -164,15 +178,18 @@ class HTTPBroker:
             raise ScopeError("HTTP request deadline exceeded")
         if failure is not None:
             if retries > 0:
-                return self.request(url, method, redirects, cors_probe, retries - 1)
+                return self.request(url, method, redirects, cors_probe, retries - 1, extra_headers, header_origin)
             raise ScopeError("HTTP transport failed: " + failure)
         if status in REDIRECT_STATUSES and "location" in headers:
             if redirects <= 0:
                 raise ScopeError("Redirect budget exhausted")
             target = "GET" if status == 303 and method != "HEAD" else method
-            return self.request(urljoin(url, headers["location"]), target, redirects - 1, cors_probe, retries)
+            return self.request(
+                urljoin(url, headers["location"]), target, redirects - 1, cors_probe, retries,
+                extra_headers, header_origin,
+            )
         if status in TRANSIENT_STATUSES and retries > 0:
-            return self.request(url, method, redirects, cors_probe, retries - 1)
+            return self.request(url, method, redirects, cors_probe, retries - 1, extra_headers, header_origin)
         if len(body) > 65536:
             raise ScopeError("HTTP response exceeds evidence limit")
         return {
