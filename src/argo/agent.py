@@ -80,7 +80,7 @@ from argo.providers import (
     model_limits,
 )
 from argo.scanners import read_sources
-from argo.scope import check_authorization
+from argo.scope import check_authorization, origin
 from argo.test_database import database_mode
 from argo.webagent import MAX_DEPTH, MAX_PAGES, WebSession
 from argo.webmatrix import run_matrix
@@ -388,6 +388,7 @@ def run_agent(
     on_progress=lambda _: None, max_steps=None, planner=CODER, validation=None, required_reviews=(),
     coding=None, project=None, intelligence_mode="offline", test_database="off", skip_local_reviews=False,
     audit_only=False, config=None, task_deadline=None, engagement=None, run_id=None, phase="all",
+    carried_findings=None, origin_filter=None,
 ):
     if not isinstance(task, str) or not task.strip() or len(task) > 8000:
         raise ValueError("Provide a task of 1–8000 characters")
@@ -403,8 +404,20 @@ def run_agent(
         raise ValueError("Cannot skip local reviews while requiring specialist reviews")
     if phase not in {"all", "matrix", "scan", "verify"}:
         raise ValueError("phase must be all, matrix, scan or verify")
+    if carried_findings is not None and (not isinstance(carried_findings, list) or len(carried_findings) > 500):
+        raise ValueError("carried_findings must be a list of at most 500 findings")
+    if carried_findings is not None and phase != "verify":
+        raise ValueError("Carried findings are accepted only in the verify phase")
     if engagement is not None and not isinstance(engagement, Engagement):
         raise ValueError("engagement must be an Engagement loaded through argo.scope.load")
+    if origin_filter is not None:
+        if engagement is None or not isinstance(origin_filter, str):
+            raise ValueError("origin_filter requires a web engagement")
+        if phase != "scan":
+            raise ValueError("origin_filter applies only to scan blocks")
+        if origin(origin_filter) not in engagement.scope.web_origins:
+            raise ValueError("origin_filter is outside the authorized engagement scope")
+    origin_limit = origin(origin_filter) if origin_filter is not None else None
     web_enabled = engagement is not None and (engagement.actions.web_observe or engagement.actions.web_validate)
     if web_enabled:
         check_authorization(engagement)
@@ -431,6 +444,7 @@ def run_agent(
         "scanners": list(SCAN_TOOLS) if engagement.actions.web_validate else [],
         "matrix_checks": len(engagement.authorization_matrix),
         "credential_roles": sorted({item.role for item in engagement.credential_refs}),
+        "origin_filter": origin_limit,
     } if web_enabled else "disabled"
     policy["audit"] = "findings_and_report_only" if audit_only else "repair_enabled"
     policy["phase"] = phase
@@ -445,13 +459,15 @@ def run_agent(
     ceiling = task_deadline if task_deadline is not None else DEFAULT_TASK_DEADLINE
     budget = task_deadline if task_deadline is not None else PRODUCT_DEADLINE_SECONDS
     deadline = min(ceiling, budget)
-    policy["task_deadline_seconds"] = ceiling
+    policy["task_deadline_seconds"] = budget
     status, summary, gaps, events, final_files = "failed", "", [], [], dict(seed)
     context_recoveries, worker_details = [], None
     if skip_local_reviews:
         gaps.append("Local specialist reviews, including mandatory Qwen finding/fix review, were skipped by operator choice. Runtime tests and source/test bindings remain enforced; no independent model review was performed.")
     if audit_only:
         gaps.append("Operator selected audit-only: findings, dedicated tests and the report are in scope; production source repair is disabled.")
+    if carried_findings:
+        gaps.append(f"Carried {len(carried_findings)} unresolved findings from an earlier run; their prior evidence IDs remain in that run's evidence store.")
     if not skip_local_reviews:
         gaps.extend(config.gaps())
     snapshot = None
@@ -462,7 +478,7 @@ def run_agent(
     consecutive_errors = 0
     finding_test_results = {}
     provider_usage_events, usage_records = [], []
-    findings = []
+    findings = [dict(item) for item in (carried_findings or [])]
     executed_scans = set()
     executed_matrix = False
     project_inventory, cve_catalog = None, None
@@ -544,6 +560,11 @@ def run_agent(
         if web_enabled:
             catalog.update(web_tool_schemas(engagement))
             catalog.update(WEB_REPRO_TOOLS)
+        if carried_findings:
+            store.add("carried_findings", {"count": len(carried_findings), "ids": [item["id"] for item in carried_findings]})
+            progress("carried findings", findings=carried_findings)
+        if origin_filter is not None:
+            gaps.append("Origin block limited to " + origin_limit + ": requests to other authorized origins are refused.")
         if phase != "all":
             phase_tools = {
                 "matrix": {"web.matrix", "web.request", "web.crawl", "findings.list", "finish"},
@@ -565,7 +586,7 @@ def run_agent(
                     else " no authorization matrix is declared."
                 )
             )
-        web_session = WebSession(engagement, store, check) if web_enabled else None
+        web_session = WebSession(engagement, store, check, origin_limit=origin_limit) if web_enabled else None
         mcp = MCPClient(profile or default_profile(), check) if use_mcp else None
         if mcp:
             progress("mcp discovery")

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from argo.advisories import load_mode
 from argo.agent import import_sources, restore, run_agent
+from argo.agent_findings import carried_findings
 from argo.agent_models import MODELS
 from argo.config import ConfigError, apply, resolve
 from argo.contracts import Actions, Engagement, Scope
@@ -50,6 +51,8 @@ def main():
     )
     sub.add_argument("--max-steps", type=int, default=None, help="Explicit action cap (1-40); otherwise includes a bounded per-finding verification budget")
     sub.add_argument("--phase", choices=["all", "matrix", "scan", "verify"], default="all", help="One engagement block inside the 30-minute budget: matrix, scan (one origin), verify, or all")
+    sub.add_argument("--origin", metavar="URL", help="Restrict this block to one authorized web origin (per-origin scan blocks)")
+    sub.add_argument("--findings-from", dest="findings_from", metavar="RUN_ID", help="Continue the unresolved findings of a saved run in the same state directory (verify phase)")
     sub.add_argument("--planner", choices=MODELS, help="Explicit local coordinator override; otherwise use the TUI-selected coding profile")
     commands.add_parser("mcp-tools").add_argument("--profile", type=Path)
     init = commands.add_parser("init")
@@ -109,6 +112,7 @@ def main():
                 "task_deadline": int(args.deadline * 3600) if args.deadline else None,
                 "intelligence_mode": args.intelligence or load_mode(args.state_dir.parent / "intelligence-settings.json"),
                 "phase": args.phase,
+                "origin_filter": args.origin,
                 "on_progress": lambda event: print(json.dumps(event), file=sys.stderr, flush=True),
             }
             if args.planner:
@@ -121,6 +125,11 @@ def main():
             else:
                 state_root, run_id = args.state_dir, None
                 project = None if args.source or args.previous else (args.project or Path.cwd())
+            if args.findings_from:
+                options["carried_findings"] = carried_findings(
+                    state_root, args.findings_from,
+                    engagement.id if engagement is not None else None,
+                )
             output = run_agent(args.task, state_root, seed=seed, project=project, run_id=run_id, **options)
         elif args.command == "mcp-tools":
             client = MCPClient(load_profile(args.profile) if args.profile else default_profile())

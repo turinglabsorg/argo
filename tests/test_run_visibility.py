@@ -193,7 +193,7 @@ def test_the_operator_deadline_replaces_the_four_hour_ceiling(tmp_path, monkeypa
     if not accepted:
         assert result["summary"] == "Agent task deadline exceeded"
     report = json.loads((Path(result["report"]).parent / "report.json").read_text())
-    assert report["task_deadline_seconds"] == (deadline or 14400)
+    assert report["task_deadline_seconds"] == (deadline or 1800)
 
 
 @pytest.mark.live

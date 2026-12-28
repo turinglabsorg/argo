@@ -100,7 +100,7 @@ def test_long_foundation_review_completes_through_controller_and_saves_evidence(
         monkeypatch.setattr('argo.inference.ENDPOINT', local.base_url)
         result = run_agent('Review source without edits', tmp_path, seed={'app.py': 'value = 1'},
                            coding=coding, use_mcp=False, required_reviews=(ANALYST,), max_steps=2,
-                           config=local_inference(local.base_url))
+                           task_deadline=14400, config=local_inference(local.base_url))
     assert result['status'] == 'complete'
     path = Path(result['report']).parent
     report = json.loads((path / 'report.json').read_text())
@@ -137,7 +137,7 @@ def test_required_review_budget_covers_source_reading_before_inference(tmp_path,
         monkeypatch.setattr('argo.inference.ENDPOINT', local.base_url)
         result = run_agent('Audit source after a long initial inventory', tmp_path, seed={'app.py': 'value = 1'},
                            coding=coding, use_mcp=False, required_reviews=required, max_steps=4, on_progress=progress,
-                           intelligence_mode=mode, config=local_inference(local.base_url))
+                           intelligence_mode=mode, task_deadline=14400, config=local_inference(local.base_url))
     assert result['status'] == ('complete' if accepted else 'failed')
     if not accepted:
         assert result['summary'] == 'Agent task deadline exceeded'
@@ -163,7 +163,7 @@ def test_skipped_local_reviews_keep_four_hour_finding_queue(tmp_path, monkeypatc
         result = run_agent(
             'Audit source after a long initial inventory', tmp_path, seed={'app.py': 'value = 1'},
             coding=coding, use_mcp=False, skip_local_reviews=True, max_steps=4, on_progress=progress,
-            intelligence_mode='offline',
+            intelligence_mode='offline', task_deadline=14400,
         )
     assert result['status'] == ('complete' if accepted else 'failed')
     if not accepted:

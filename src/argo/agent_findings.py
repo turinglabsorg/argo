@@ -1,10 +1,12 @@
 import hashlib
 import json
+import re
+from pathlib import Path
 
 from argo.contracts import Finding
 from argo.evidence import clean, read_evidence
 from argo.finding_review import apply_review
-from argo.finding_validation import apply_result, selected_finding
+from argo.finding_validation import RESOLVED, apply_result, selected_finding, state
 from argo.workspace import validate_path
 
 FINDING_SCHEMA = {
@@ -72,6 +74,47 @@ def web_findings(result, evidence_id, tool):
         except (ValueError, TypeError, KeyError):
             continue
     return clean(findings)
+
+
+CARRIED_TEXT_FIELDS = ("title", "asset", "rule", "severity", "status", "explanation", "remediation")
+
+
+def carried_findings(state_root, run_id, engagement_id=None):
+    """Unresolved findings of an earlier saved run in the same state directory.
+
+    A verify block continues the scan and matrix blocks: findings keep their IDs and
+    locked claims, while new test evidence and verdicts belong to the new run.
+    """
+    if not isinstance(run_id, str) or not re.fullmatch(r"[a-f0-9]{32}", run_id):
+        raise ValueError("Invalid previous run ID")
+    root = Path(state_root) / run_id
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError("Previous run is unavailable")
+    try:
+        report = json.loads((root / "report.json").read_text())
+    except (OSError, ValueError) as exc:
+        raise ValueError("Previous run report is unreadable") from exc
+    if report.get("kind") != "isolated_agent":
+        raise ValueError("Previous run is not an isolated agent report")
+    web = report.get("web") or {}
+    if engagement_id is not None and web.get("engagement") != engagement_id:
+        raise ValueError("Previous run belongs to a different engagement")
+    values = report.get("findings")
+    if not isinstance(values, list) or len(values) > 500:
+        raise ValueError("Previous run findings are invalid")
+    carried, seen = [], set()
+    for item in values:
+        if not isinstance(item, dict):
+            raise ValueError("Previous finding must be an object")
+        identity = item.get("id")
+        if not isinstance(identity, str) or not re.fullmatch(r"[a-f0-9]{16}", identity) or identity in seen:
+            raise ValueError("Previous finding has an invalid or duplicate ID")
+        if any(not isinstance(item.get(key), str) or not item[key] for key in CARRIED_TEXT_FIELDS):
+            raise ValueError("Previous finding is incomplete")
+        seen.add(identity)
+        if state(item) not in RESOLVED:
+            carried.append(clean(item))
+    return carried
 
 
 def tool_findings(data, evidence_id):
