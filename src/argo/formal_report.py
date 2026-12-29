@@ -8,6 +8,7 @@ blocks), the latest terminal verdict wins: a ``pending`` placeholder never
 overwrites a ``reproduced``/``refuted``/``inconclusive`` result.
 """
 
+import html
 import json
 import re
 import textwrap
@@ -62,6 +63,11 @@ class ReportGateError(ValueError):
     def __init__(self, problems):
         self.problems = list(problems)
         super().__init__("Formal report refused: " + "; ".join(self.problems))
+
+
+def plain(text):
+    """Scanner prose arrives as HTML fragments; the document prints sentences."""
+    return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", str(text))).split())
 
 
 def _finding_texts(finding):
@@ -348,12 +354,12 @@ def render_markdown(data, title=None, override=None):
                 lines.append(f"**Verified in run:** `{finding['_verdict_in']}`")
             lines.append("")
             if finding.get("explanation"):
-                lines += [str(finding["explanation"]), ""]
+                lines += [plain(finding["explanation"]), ""]
             verification = finding.get("verification") or {}
             if verification.get("explanation"):
-                lines += [f"**Verification:** {verification['explanation']}", ""]
+                lines += [f"**Verification:** {plain(verification['explanation'])}", ""]
             if finding.get("remediation"):
-                lines += [f"**Remediation:** {finding['remediation']}", ""]
+                lines += [f"**Remediation:** {plain(finding['remediation'])}", ""]
             confirmation = confirmation_of(finding)
             if confirmation:
                 detail = describe(finding)
@@ -435,12 +441,12 @@ def _blocks(data, title, override=None):
             if finding.get("cwe"):
                 blocks.append((0, f"CWE: {finding['cwe']}"))
             if finding.get("explanation"):
-                blocks.append((0, str(finding["explanation"])))
+                blocks.append((0, plain(finding["explanation"])))
             verification = finding.get("verification") or {}
             if verification.get("explanation"):
-                blocks.append((0, "Verification: " + str(verification["explanation"])))
+                blocks.append((0, "Verification: " + plain(verification["explanation"])))
             if finding.get("remediation"):
-                blocks.append((0, "Remediation: " + str(finding["remediation"])))
+                blocks.append((0, "Remediation: " + plain(finding["remediation"])))
             if finding.get("evidence_ids"):
                 blocks.append((0, "Evidence: " + ", ".join(e[:12] for e in finding["evidence_ids"])))
     if data.get("coverage_gaps"):
@@ -467,6 +473,10 @@ def _blocks(data, title, override=None):
     return blocks
 
 
+PDF_TEXT_WIDTH = 483.0
+PDF_GLYPH = {0: 0.52, 1: 0.56, 2: 0.56}
+
+
 def _pdf_text(text):
     return str(text).encode("cp1252", "replace")
 
@@ -488,7 +498,7 @@ def render_pdf(data, title=None, override=None):
     y = 780.0
     for level, text in _blocks(data, title, override):
         size = {1: 16, 2: 12}.get(level, 10)
-        width = 96 if level == 0 else 100
+        width = int(PDF_TEXT_WIDTH / (PDF_GLYPH[level] * size))
         wrapped = textwrap.wrap(str(text), width=width) or [""]
         for chunk in wrapped:
             if y < 60:
@@ -496,7 +506,7 @@ def render_pdf(data, title=None, override=None):
                 lines, y = [], 780.0
             lines.append((1 if level == 0 else 2, size, y, chunk))
             y -= size + 6
-        y -= 8 if level else 2
+        y -= {2: 10}.get(level, 14 if level == 1 else 2)
     pages.append(lines)
 
     bodies = {}

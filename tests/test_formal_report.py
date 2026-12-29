@@ -149,3 +149,34 @@ def test_unresolved_gap_keeps_only_findings_still_pending():
     ]
     gaps = merge_reports(reports)["coverage_gaps"]
     assert gaps == ["Runtime verification unresolved for these findings: def (pending)"]
+
+
+def test_pdf_lines_stay_inside_the_printable_width():
+    long_title = "RagusaPass web security validation and remediation record " * 2
+    runs = {
+        "run_ids": ["a" * 32, "b" * 32],
+        "engagement_id": "e",
+        "origins": ["https://app.example"],
+        "scans": [],
+    }
+    data = merge_reports([_report("k" * 32, [_finding("reproduced")], **runs)])
+    pdf = render_pdf(data, title=long_title)
+    factor = {b"1": 0.52, b"2": 0.56}
+    drawn = re.findall(rb"BT /F(\d) (\d+) Tf 56 [\d.]+ Td \((.*)\) Tj ET", pdf)
+    assert drawn
+    for font, size, text in drawn:
+        assert len(text) * factor[font] * int(size) <= 483, text[:60]
+
+
+def test_scanner_html_prose_is_printed_as_text():
+    finding = _finding(
+        "reproduced",
+        explanation="<p>Header is permissive.</p> ZAP 10055.",
+        remediation="<p>Set an allowlist.</p>",
+    )
+    md = render_markdown(_report("l" * 32, [finding]))
+    pdf = render_pdf(_report("l" * 32, [finding]))
+    assert "<p>" not in md.split("## Findings")[1]
+    assert "Header is permissive. ZAP 10055." in md
+    assert "**Remediation:** Set an allowlist." in md
+    assert b"<p>" not in pdf
