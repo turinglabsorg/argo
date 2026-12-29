@@ -1,14 +1,15 @@
 import json
 from pathlib import Path
 
-from argo.formal_report import generate, merge_reports, render_markdown, verdict_of
+from argo.formal_report import generate, merge_reports, plain_text, render_markdown, verdict_of
 
 
 def _finding(state, **overrides):
     item = {
         "id": "abc", "title": "CSP: Wildcard Directive", "severity": "medium",
         "status": "suspected", "asset": "https://app.example/", "rule": "zap.10055",
-        "cwe": "CWE-693", "explanation": "Wildcard CSP.", "remediation": "Set an explicit allowlist.",
+        "cwe": "CWE-693", "explanation": "<p>Wildcard CSP.</p> ZAP baseline alert 10055 on https://app.example/.",
+        "remediation": "<p>Set an explicit allowlist.</p>",
         "evidence_ids": ["e" * 64], "verification": {"state": state, "explanation": "Probe evidence."},
     }
     item.update(overrides)
@@ -38,7 +39,13 @@ def test_verdict_mapping_for_controller_reports():
     assert verdict_of({"status": "suspected"}) == "pending"
 
 
-def test_generate_writes_md_and_pdf(tmp_path):
+def test_plain_text_strips_scanner_html_but_keeps_code_tokens():
+    text = plain_text("<p>External stylesheet <link> loading fonts.</p> ZAP baseline alert 90003 on https://x.example/a.js. Passive scanner output; exploitability is unverified until independently reproduced.")
+    assert text == "External stylesheet <link> loading fonts."
+    assert "<p>" not in text and "ZAP baseline alert" not in text
+
+
+def test_generate_writes_clean_md_and_pdf(tmp_path):
     first, second = tmp_path / "a", tmp_path / "b"
     first.mkdir()
     second.mkdir()
@@ -47,11 +54,32 @@ def test_generate_writes_md_and_pdf(tmp_path):
     result = generate([first, second], tmp_path / "out", formats=("md", "pdf"), title="Formal test")
     assert result["findings"] == 1
     md = Path(result["md"]).read_text()
-    assert "# Formal test" in md and "Confirmed (reproduced)" in md and "Pending verification" not in md.split("## Findings")[1].split("###")[0]
+    assert "# Formal test" in md and "Confirmed (1)" in md and "Pending" not in md.split("## Findings overview")[1].split("###")[0]
+    assert "<p>" not in md and "a" * 32 not in md and "e" * 64 not in md
+    assert "Evidence" not in md
     pdf = Path(result["pdf"]).read_bytes()
-    assert pdf.startswith(b"%PDF-1.4") and b"%%EOF" in pdf and b"Formal test" in pdf
+    assert pdf.startswith(b"%PDF-") and b"%%EOF" in pdf
 
 
-def test_render_markdown_escapes_counts():
-    md = render_markdown(_report("x", [_finding("refuted"), _finding("inconclusive", id="def")]))
-    assert "Refuted (1)" in md and "Inconclusive (1)" in md
+def test_render_markdown_localizes_labels_and_counts():
+    md = render_markdown(_report("x", [_finding("refuted"), _finding("inconclusive", id="def")]), lang="it")
+    assert "Segnalazioni" in md and "Confutate (1)" in md and "Non conclusive (1)" in md
+    assert "Refuted" not in md and "Confirmed" not in md
+
+
+def test_generate_uses_translator_for_other_language(tmp_path):
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "report.json").write_text(json.dumps(_report("c" * 32, [_finding("reproduced")])))
+    translated = {}
+
+    def translator(texts, lang):
+        translated.update({text: f"[{lang}] {text}" for text in texts})
+        return translated
+
+    result = generate([run], tmp_path / "out", formats=("md",), title="Prova", lang="it", translator=translator)
+    md = Path(result["md"]).read_text()
+    assert "Wildcard CSP." in md
+    assert "[it] CSP: Wildcard Directive" in md
+    assert "[it] Probe evidence." in md
+    assert "<p>" not in md

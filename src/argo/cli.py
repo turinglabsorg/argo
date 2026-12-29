@@ -14,6 +14,7 @@ from argo.contracts import Actions, Engagement, Scope
 from argo.controller import run
 from argo.evidence import read_state, redact, verify
 from argo.formal_report import generate as generate_formal_report
+from argo.formal_report import translate_texts
 from argo.mcp import MCPClient, default_profile, load_profile
 from argo.providers import SETTINGS, load_settings, save_local_endpoint, save_reviewer
 from argo.scope import ScopeError, authorize, digest, load, normalize, save
@@ -106,6 +107,9 @@ def main():
     report_parser.add_argument("--format", choices=["md", "pdf", "both"], help="Generate a formal report from the supplied run(s), in chronological order")
     report_parser.add_argument("--output-dir", type=Path, help="Where to write formal-report.md/.pdf (default: last run's directory)")
     report_parser.add_argument("--title", help="Formal report title")
+    report_parser.add_argument("--lang", choices=["it", "en"], default="en", help="Report language; text from the runs in the other language is translated through the active model profile")
+    report_parser.add_argument("--settings", type=Path, default=SETTINGS, help="Model settings file used for translation (default: ~/.argo/models.json)")
+    report_parser.add_argument("--translations", type=Path, help="Optional JSON file to reuse and store translations")
     args = parser.parse_args()
     try:
         if args.command == "tui" or (args.command is None and sys.stdin.isatty()):
@@ -208,8 +212,12 @@ def main():
             paths = [run_path(args.state_dir, run_id) for run_id in args.run_ids]
             if args.format:
                 formats = ("md", "pdf") if args.format == "both" else (args.format,)
+
+                def translator(texts, lang):
+                    return translate_texts(texts, lang, load_settings(args.settings).coding, cache_path=args.translations)
+
                 output = generate_formal_report(
-                    paths, args.output_dir or paths[-1], formats=formats, title=args.title
+                    paths, args.output_dir or paths[-1], formats=formats, title=args.title, lang=args.lang, translator=translator
                 )
                 output = {"run_ids": args.run_ids, **output}
             else:
