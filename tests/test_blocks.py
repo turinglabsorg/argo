@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from argo.agent import run_agent
-from argo.agent_findings import carried_findings
+from argo.agent_findings import carried_findings, inherited_lines, settled_findings
 from argo.cli import main
 from argo.contracts import Actions, Engagement, Scope
 from argo.evidence import EvidenceStore
@@ -154,3 +154,71 @@ def test_verify_phase_carries_pending_findings_and_finishes_with_them(tmp_path, 
     report = json.loads((Path(result["report"]).parent / "report.json").read_text())
     assert [item["id"] for item in report["findings"]] == [PENDING["id"]]
     assert any("Carried 1 unresolved findings" in gap for gap in report["coverage_gaps"])
+
+
+def test_settled_findings_carry_decided_findings_with_their_run(tmp_path):
+    run_id = "5" * 32
+    write_run(tmp_path, run_id, {
+        "kind": "isolated_agent", "run_id": run_id, "web": {"engagement": "ragusapass"},
+        "findings": [PENDING, RESOLVED],
+    })
+    settled = settled_findings(tmp_path, run_id, "ragusapass")
+    assert [(item["id"], item["verified_in_run"]) for item in settled] == [(RESOLVED["id"], run_id)]
+    with pytest.raises(ValueError, match="different engagement"):
+        settled_findings(tmp_path, run_id, "other")
+
+
+def test_settled_findings_inherit_across_a_chain(tmp_path):
+    first, second = "6" * 32, "7" * 32
+    write_run(tmp_path, first, {
+        "kind": "isolated_agent", "run_id": first, "web": {"engagement": "ragusapass"}, "findings": [RESOLVED],
+    })
+    inherited = settled_findings(tmp_path, first, "ragusapass")
+    write_run(tmp_path, second, {
+        "kind": "isolated_agent", "run_id": second, "web": {"engagement": "ragusapass"},
+        "findings": [PENDING], "inherited_findings": inherited,
+    })
+    settled = settled_findings(tmp_path, second, "ragusapass")
+    assert [(item["id"], item["verified_in_run"]) for item in settled] == [(RESOLVED["id"], first)]
+
+
+def test_inherited_findings_are_reported_with_their_source_run():
+    inherited = [{**RESOLVED, "verified_in_run": "8" * 32}]
+    section = "\n".join(inherited_lines(inherited))
+    assert "Confirmed earlier in this engagement" in section
+    assert "Verified in run: `" + "8" * 32 + "`" in section
+    assert RESOLVED["evidence_ids"][0] in section
+    assert inherited_lines([]) == []
+
+
+def test_run_agent_rejects_inherited_findings_outside_verify_and_unsettled_ones(tmp_path):
+    with pytest.raises(ValueError, match="verify phase"):
+        run_agent("Check", tmp_path, phase="scan",
+                  inherited_findings=[{**RESOLVED, "verified_in_run": "9" * 32}], use_mcp=False)
+    with pytest.raises(ValueError, match="already be decided"):
+        run_agent("Check", tmp_path, phase="verify",
+                  inherited_findings=[{**PENDING, "verified_in_run": "9" * 32}], use_mcp=False)
+    with pytest.raises(ValueError, match="no source run"):
+        run_agent("Check", tmp_path, phase="verify", inherited_findings=[RESOLVED], use_mcp=False)
+
+
+@pytest.mark.live
+def test_verify_report_keeps_findings_settled_by_an_earlier_block(tmp_path):
+    from test_providers import endpoint
+
+    engagement = engagement_for()
+    actions = [{"action": "finish", "parameters": {"summary": "No pending findings left in this block."}}]
+    inherited = [{**RESOLVED, "verified_in_run": "a" * 32}]
+    with endpoint("openai", replies=actions) as (coding, _):
+        result = run_agent(
+            "Verify the carried findings", tmp_path, coordinator=coding, use_mcp=False, skip_reviews=True,
+            max_steps=2, phase="verify", carried_findings=[PENDING], inherited_findings=inherited,
+            engagement=engagement,
+        )
+    assert result["status"] == "complete", result
+    report = Path(result["report"]).read_text()
+    assert "Confirmed earlier in this engagement" in report
+    assert "Verified in run: `" + "a" * 32 + "`" in report
+    report_json = json.loads((Path(result["report"]).parent / "report.json").read_text())
+    assert [item["id"] for item in report_json["inherited_findings"]] == [RESOLVED["id"]]
+    assert [item["id"] for item in report_json["findings"]] == [PENDING["id"]]

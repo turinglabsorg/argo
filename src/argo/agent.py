@@ -9,7 +9,14 @@ import httpx
 from jsonschema import Draft202012Validator, ValidationError
 
 from argo.advisories import AdvisoryService, review_context
-from argo.agent_findings import FINDING_SCHEMA, apply_cve_reviews, merge_findings, tool_findings
+from argo.agent_findings import (
+    FINDING_SCHEMA,
+    apply_cve_reviews,
+    inherited_lines,
+    merge_findings,
+    tool_findings,
+    validate_inherited,
+)
 from argo.agent_models import (
     edit,
     edit_request,
@@ -383,7 +390,7 @@ def run_agent(
     on_progress=lambda _: None, max_steps=None, coordinator=None, coder=None, validation=None, required_reviews=(),
     project=None, intelligence_mode="offline", test_database="off", skip_reviews=False,
     audit_only=False, config=None, task_deadline=None, engagement=None, run_id=None, phase="all",
-    carried_findings=None, origin_filter=None, verify_limit=None, nuclei_subset=None,
+    carried_findings=None, inherited_findings=None, origin_filter=None, verify_limit=None, nuclei_subset=None,
 ):
     if not isinstance(task, str) or not task.strip() or len(task) > 8000:
         raise ValueError("Provide a task of 1–8000 characters")
@@ -403,6 +410,9 @@ def run_agent(
         raise ValueError("carried_findings must be a list of at most 500 findings")
     if carried_findings is not None and phase != "verify":
         raise ValueError("Carried findings are accepted only in the verify phase")
+    inherited_findings = validate_inherited(inherited_findings)
+    if inherited_findings and phase != "verify":
+        raise ValueError("Inherited findings are accepted only in the verify phase")
     if verify_limit is not None:
         if type(verify_limit) is not int or not 1 <= verify_limit <= 50:
             raise ValueError("verify_limit must be an integer between 1 and 50")
@@ -489,6 +499,17 @@ def run_agent(
         gaps.append("Operator selected audit-only: findings, dedicated tests and the report are in scope; production source repair is disabled.")
     if carried_findings:
         gaps.append(f"Carried {len(carried_findings)} unresolved findings from an earlier run; their prior evidence IDs remain in that run's evidence store.")
+    if inherited_findings:
+        decided = {"reproduced": 0, "fixed": 0, "refuted": 0, "inconclusive": 0}
+        for item in inherited_findings:
+            decided[state(item)] += 1
+        sources = sorted({item["verified_in_run"] for item in inherited_findings})
+        gaps.append(
+            f"Earlier blocks of this engagement already settled {len(inherited_findings)} finding(s): "
+            f"{decided['reproduced'] + decided['fixed']} confirmed, {decided['refuted']} refuted, "
+            f"{decided['inconclusive']} inconclusive (run {', '.join(source[:12] for source in sources)}). "
+            "This block did not retest them and reports them unchanged, with their original evidence."
+        )
     if verify_limit is not None:
         gaps.append(f"Verify block processes at most {len(verify_active)} findings: {', '.join(verify_active)}. The rest stay pending for a later block.")
     if nuclei_subset is not None:
@@ -590,6 +611,12 @@ def run_agent(
         if carried_findings:
             store.add("carried_findings", {"count": len(carried_findings), "ids": [item["id"] for item in carried_findings]})
             progress("carried findings", findings=carried_findings)
+        if inherited_findings:
+            store.add("inherited_findings", {
+                "count": len(inherited_findings),
+                "ids": [item["id"] for item in inherited_findings],
+                "sources": sorted({item["verified_in_run"] for item in inherited_findings}),
+            })
         if origin_filter is not None:
             gaps.append("Origin block limited to " + origin_limit + ": requests to other authorized origins are refused.")
         if phase != "all":
@@ -1180,7 +1207,8 @@ def run_agent(
             groups = verification_groups(findings)
             report = {
                 "kind": "isolated_agent", "run_id": store.run_id, "engagement_id": "isolated-agent", "status": status,
-                "summary": summary, "findings": findings, "coverage_gaps": gaps, "tools": events,
+                "summary": summary, "findings": findings, "inherited_findings": inherited_findings,
+                "coverage_gaps": gaps, "tools": events,
                 "workspace_evidence": snapshot, "code": str(store.path / "code"), "diff": str(store.path / "changes.diff"),
                 "models": {"coordinator": planner, "coder": coder, "reviewer": reviewer_model(), "specialists": {} if skip_reviews else {role: profile.model for role, profile in specialists.items()}},
                 "reviews": policy["reviews"],
@@ -1238,6 +1266,7 @@ def run_agent(
                     lines += [f"- Incomplete check: {gap}" for gap in gaps]
                 if not groups[name] and not (name == "incomplete" and gaps):
                     lines += ["None.", ""]
+            lines += inherited_lines(inherited_findings)
             if provider_usage_events:
                 totals = report["usage_summary"]
                 measured = totals["cache_measured_responses"]

@@ -55,3 +55,14 @@ def test_generate_writes_md_and_pdf(tmp_path):
 def test_render_markdown_escapes_counts():
     md = render_markdown(_report("x", [_finding("refuted"), _finding("inconclusive", id="def")]))
     assert "Refuted (1)" in md and "Inconclusive (1)" in md
+
+
+def test_inherited_findings_from_a_later_block_keep_their_source_run():
+    inherited = _finding("reproduced", id="cafebabe12345678")
+    inherited["verified_in_run"] = "4" * 32
+    merged = merge_reports([
+        _report("5" * 32, [_finding("pending", id="cafebabe12345678")], inherited_findings=[inherited]),
+    ])
+    assert [f["verdict"] for f in merged["findings"]] == ["reproduced"]
+    assert merged["findings"][0]["_verdict_in"] == "4" * 32
+    assert "Verified in run:** `" + "4" * 32 + "`" in render_markdown(merged)

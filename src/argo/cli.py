@@ -7,7 +7,7 @@ from pathlib import Path
 
 from argo.advisories import load_mode
 from argo.agent import import_sources, restore, run_agent
-from argo.agent_findings import carried_findings
+from argo.agent_findings import carried_findings, settled_findings
 from argo.config import ConfigError, apply, resolve
 from argo.contracts import Actions, Engagement, Scope
 from argo.controller import run
@@ -164,6 +164,10 @@ def main():
                 project = None if args.source or args.previous else (args.project or Path.cwd())
             if args.findings_from:
                 options["carried_findings"] = carried_findings(
+                    state_root, args.findings_from,
+                    engagement.id if engagement is not None else None,
+                )
+                options["inherited_findings"] = settled_findings(
                     state_root, args.findings_from,
                     engagement.id if engagement is not None else None,
                 )

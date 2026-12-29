@@ -79,12 +79,8 @@ def web_findings(result, evidence_id, tool):
 CARRIED_TEXT_FIELDS = ("title", "asset", "rule", "severity", "status", "explanation", "remediation")
 
 
-def carried_findings(state_root, run_id, engagement_id=None):
-    """Unresolved findings of an earlier saved run in the same state directory.
-
-    A verify block continues the scan and matrix blocks: findings keep their IDs and
-    locked claims, while new test evidence and verdicts belong to the new run.
-    """
+def previous_report(state_root, run_id, engagement_id=None):
+    """The saved report a verify block continues, read and validated."""
     if not isinstance(run_id, str) or not re.fullmatch(r"[a-f0-9]{32}", run_id):
         raise ValueError("Invalid previous run ID")
     root = Path(state_root) / run_id
@@ -99,10 +95,17 @@ def carried_findings(state_root, run_id, engagement_id=None):
     web = report.get("web") or {}
     if engagement_id is not None and web.get("engagement") != engagement_id:
         raise ValueError("Previous run belongs to a different engagement")
-    values = report.get("findings")
+    return report
+
+
+def previous_findings(report, key="findings"):
+    """The findings under one report key, checked for identity and completeness."""
+    values = report.get(key)
+    if values is None:
+        return []
     if not isinstance(values, list) or len(values) > 500:
         raise ValueError("Previous run findings are invalid")
-    carried, seen = [], set()
+    checked, seen = [], set()
     for item in values:
         if not isinstance(item, dict):
             raise ValueError("Previous finding must be an object")
@@ -112,9 +115,100 @@ def carried_findings(state_root, run_id, engagement_id=None):
         if any(not isinstance(item.get(key), str) or not item[key] for key in CARRIED_TEXT_FIELDS):
             raise ValueError("Previous finding is incomplete")
         seen.add(identity)
+        checked.append(item)
+    return checked
+
+
+def carried_findings(state_root, run_id, engagement_id=None):
+    """Unresolved findings of an earlier saved run in the same state directory.
+
+    A verify block continues the scan and matrix blocks: findings keep their IDs and
+    locked claims, while new test evidence and verdicts belong to the new run.
+    """
+    report = previous_report(state_root, run_id, engagement_id)
+    return clean([item for item in previous_findings(report) if state(item) not in RESOLVED])
+
+
+def settled_findings(state_root, run_id, engagement_id=None):
+    """Findings the chain already decided, each with the run that decided it.
+
+    A verify block re-tests only the unresolved findings, so the ones settled by an earlier
+    block would vanish from every later report and the last artifact of a chain would
+    under-report the engagement. They travel forward read-only: the block reports them with
+    the evidence and the source run, and never tests them again.
+    """
+    report = previous_report(state_root, run_id, engagement_id)
+    settled, seen = [], set()
+    for item in previous_findings(report, "inherited_findings"):
+        source = item.get("verified_in_run")
+        if not isinstance(source, str) or not re.fullmatch(r"[a-f0-9]{32}", source):
+            raise ValueError("Inherited finding has no source run")
+        if item["id"] in seen:
+            continue
+        seen.add(item["id"])
+        settled.append(clean(item))
+    for item in previous_findings(report):
+        if item["id"] in seen or state(item) not in RESOLVED:
+            continue
+        seen.add(item["id"])
+        settled.append(clean({**item, "verified_in_run": report.get("run_id")}))
+    return settled
+
+
+def validate_inherited(inherited):
+    """Findings inherited from earlier blocks, kept read-only and never re-tested."""
+    if inherited is None:
+        return []
+    if not isinstance(inherited, list) or len(inherited) > 500:
+        raise ValueError("inherited_findings must be a list of at most 500 findings")
+    checked, seen = [], set()
+    for item in inherited:
+        if not isinstance(item, dict):
+            raise ValueError("Inherited finding must be an object")
+        identity = item.get("id")
+        if not isinstance(identity, str) or not re.fullmatch(r"[a-f0-9]{16}", identity) or identity in seen:
+            raise ValueError("Inherited finding has an invalid or duplicate ID")
+        if any(not isinstance(item.get(key), str) or not item[key] for key in CARRIED_TEXT_FIELDS):
+            raise ValueError("Inherited finding is incomplete")
+        source = item.get("verified_in_run")
+        if not isinstance(source, str) or not re.fullmatch(r"[a-f0-9]{32}", source):
+            raise ValueError("Inherited finding has no source run")
         if state(item) not in RESOLVED:
-            carried.append(clean(item))
-    return carried
+            raise ValueError("Inherited findings must already be decided")
+        seen.add(identity)
+        checked.append(clean(item))
+    return checked
+
+
+def inherited_lines(inherited):
+    """Report sections for the findings earlier blocks of the same chain already decided.
+
+    The source run travels with every entry, so a reader of the last artifact of a chain
+    knows the block did not confirm anything by itself.
+    """
+    if not inherited:
+        return []
+    sections = (
+        ("Confirmed earlier in this engagement", ("reproduced", "fixed")),
+        ("Refuted earlier in this engagement", ("refuted",)),
+        ("Inconclusive earlier in this engagement", ("inconclusive",)),
+    )
+    lines = []
+    for heading, states in sections:
+        items = [item for item in inherited if state(item) in states]
+        if not items:
+            continue
+        lines += ["### " + heading, ""]
+        for item in items:
+            lines += [
+                "#### " + item["title"], "",
+                f"{state(item)} · {item['severity']} · {item['asset']}", "",
+                item["explanation"], "",
+                "Remediation: " + item["remediation"], "",
+                "Evidence: " + ", ".join(item["evidence_ids"]) + " (stored in the run below)", "",
+                f"Verified in run: `{item['verified_in_run']}`. Settled by an earlier block of this engagement and not retested here.", "",
+            ]
+    return lines
 
 
 def tool_findings(data, evidence_id):
