@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 
-from argo.formal_report import generate, merge_reports, render_markdown, render_pdf, verdict_of
+from argo.formal_report import generate, merge_reports, render_markdown, verdict_of
 
 
 def _finding(state, **overrides):
@@ -40,7 +40,8 @@ def test_verdict_mapping_for_controller_reports():
 
 def test_generate_writes_md_and_pdf(tmp_path):
     first, second = tmp_path / "a", tmp_path / "b"
-    first.mkdir(); second.mkdir()
+    first.mkdir()
+    second.mkdir()
     (first / "report.json").write_text(json.dumps(_report("a" * 32, [_finding("pending")])))
     (second / "report.json").write_text(json.dumps(_report("b" * 32, [_finding("reproduced")])))
     result = generate([first, second], tmp_path / "out", formats=("md", "pdf"), title="Formal test")
