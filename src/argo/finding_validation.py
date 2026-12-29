@@ -170,7 +170,7 @@ def next_verification(findings, test_results=None, require_review=True):
             "finding_id": item["id"], "asset": item["asset"], "hypothesis": item["explanation"],
             "state": state(item), "mode": "web_probes",
             "latest_test_evidence_id": (item.get("verification") or {}).get("test_evidence_id"),
-            "required_sequence": "Call findings.web_test with three fresh probes (positive_control, negative_control, regression); inspect the outcomes and record findings.web_verdict. Use findings.defer only for an observed blocker.",
+            "required_sequence": "Call findings.web_test with three fresh probes (positive_control, negative_control, regression); inspect the outcomes, run findings.web_retest and record findings.web_verdict. Use findings.defer only for an observed blocker.",
         }
     node = item["asset"].endswith((".js", ".cjs", ".mjs", ".ts", ".tsx", "package.json", "package-lock.json", "yarn.lock"))
     tests = {role: "tests/argo-security/" + (f"{item['id']}_{role}.test.cjs" if node else f"test_{item['id']}_{role}.py") for role in ROLES}
@@ -236,7 +236,7 @@ def check_verification_edit(findings, paths):
     pending = next_verification(findings)
     if pending and any(not path.startswith("tests/argo-security/") for path in paths):
         if pending.get("mode") == "web_probes":
-            raise ValueError("Verify pending web findings before editing implementation: use findings.web_test and findings.web_verdict for " + pending["finding_id"])
+            raise ValueError("Verify pending web findings before editing implementation: use findings.web_test, findings.web_retest and findings.web_verdict for " + pending["finding_id"])
         raise ValueError("Verify pending findings before editing implementation or generic tests. Create three dedicated test files for " + pending["finding_id"] + ": " + ", ".join(pending["suggested_test_files"].values()))
 
 

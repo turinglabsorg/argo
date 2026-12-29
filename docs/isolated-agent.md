@@ -84,7 +84,20 @@ response without the declared forbidden fields). Each probe is recorded as `web_
 consumes the engagement budget. `findings.web_verdict` accepts `reproduced` (controls passed, regression
 failed), `refuted` (all passed), `fixed` (the unchanged original reproduction probes now all pass) or
 `inconclusive`; conclusive verdicts require bound reviewer approval, and the original probes are locked for
-retesting a fix. A reproduced or fixed finding becomes `confirmed`, a refuted one `rejected`. Reports
+retesting a fix. Because the same session authors the probes and the quote it asserts, `findings.web_retest`
+re-checks the recorded finding with two clean-room lanes. Lane 1 is deterministic and model-free: it takes the
+verbatim string the discovery relied on (a forbidden body string or header value on the allowed proof probe),
+then replays the frozen triple `baseline -> proof -> baseline` three times through the same broker. It confirms
+only when the string appears in every fresh proof response, in no fresh baseline response, and both exchanges
+keep the status class they had at discovery; each of the nine exchanges is recorded as `web_retest_probe`
+evidence, separate from the original `web_probe` records. Lane 2 runs when the finding declares no verbatim
+string: a separate isolated session, configured with `argo models --set-role retester PROFILE`, receives only
+the recorded exchanges, their statuses and the strings they declare — never the finding id, title, severity,
+description or remediation — and answers `confirmed`, `refuted` or `inconclusive` naming the exchange it used.
+A failed replay never refutes a finding: it falls back to the reviewer gate. A string that cannot sit inside
+the 8 KiB body window a probe records is refused when the finding is tested, so a quote is never asserted
+about bytes the evidence does not hold. Reports distinguish a finding confirmed by clean-room replay from one
+only the reviewer confirmed, and from an inconclusive one. A reproduced or fixed finding becomes `confirmed`, a refuted one `rejected`. Reports
 list findings under Confirmed, Hypotheses, Rejected and Incomplete checks, with coverage gaps in the
 last section. General network discovery is still not enabled.
 
