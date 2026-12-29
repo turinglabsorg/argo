@@ -421,6 +421,10 @@ class BrokerProxy:
                     }
                 )
 
+    def denial_report(self):
+        with self._lock:
+            return [dict(item) for item in self.denied], self.denied_count
+
     @property
     def url(self):
         host = self.host
