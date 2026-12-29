@@ -60,23 +60,27 @@ def merge_reports(reports):
         for scan in web.get("scans") or []:
             if scan not in scans:
                 scans.append(scan)
-        for finding in report.get("findings") or []:
+        entries = [(item, item.get("verified_in_run")) for item in report.get("inherited_findings") or []]
+        entries += [(item, report.get("run_id")) for item in report.get("findings") or []]
+        for finding, source in entries:
             key = finding.get("id")
             if not key:
                 continue
             if key not in merged:
                 merged[key] = dict(finding)
-                merged[key]["_seen_in"] = [report.get("run_id")]
-                merged[key]["_verdict_in"] = None
+                merged[key]["_seen_in"] = [source]
+                merged[key]["_verdict_in"] = source if verdict_of(finding) in TERMINAL else None
                 order.append(key)
                 continue
+            if source in merged[key].get("_seen_in", []):
+                continue
             current = merged[key]
-            current.setdefault("_seen_in", []).append(report.get("run_id"))
+            current.setdefault("_seen_in", []).append(source)
             new_verdict, old_verdict = verdict_of(finding), verdict_of(current)
             if new_verdict in TERMINAL or (new_verdict != "pending" and old_verdict == "pending"):
                 current.update(finding)
                 current["_seen_in"] = [r for r in current.get("_seen_in", []) if r]
-                current["_verdict_in"] = report.get("run_id")
+                current["_verdict_in"] = source
     findings = []
     for key in order:
         item = merged[key]
