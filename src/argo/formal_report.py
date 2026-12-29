@@ -89,7 +89,9 @@ def required_gaps(data):
     requirements = []
     unverified = [f for f in findings if (f.get("verdict") or verdict_of(f)) == "pending"]
     if unverified:
-        requirements.append(("unverified", f"{len(unverified)} finding(s) were not verified in the supplied runs"))
+        requirements.append(
+            ("unverified", f"{len(unverified)} finding(s) were not verified in the supplied runs")
+        )
     unevidenced = [f for f in findings if not f.get("evidence_ids")]
     if unevidenced:
         requirements.append(("evidence", f"{len(unevidenced)} finding(s) cite no evidence"))
@@ -221,14 +223,20 @@ def _severity_rank(severity):
 def _sorted(findings, verdict):
     return sorted(
         (f for f in findings if f["verdict"] == verdict),
-        key=lambda f: (_severity_rank(f.get("severity")), str(f.get("asset") or ""), str(f.get("title") or "")),
+        key=lambda f: (
+            _severity_rank(f.get("severity")),
+            str(f.get("asset") or ""),
+            str(f.get("title") or ""),
+        ),
     )
 
 
 def _with_verdicts(data):
     data = clean(data)
     normalized = dict(data)
-    normalized["findings"] = [{**f, "verdict": f.get("verdict") or verdict_of(f)} for f in data.get("findings") or []]
+    normalized["findings"] = [
+        {**f, "verdict": f.get("verdict") or verdict_of(f)} for f in data.get("findings") or []
+    ]
     return normalized
 
 
@@ -252,7 +260,8 @@ def render_markdown(data, title=None, override=None):
         f"Findings: **{len(findings)}** — "
         + ", ".join(f"{by_verdict.get(v, 0)} {LABELS[v].lower()}" for v in ORDER),
         "",
-        "By severity: " + ", ".join(f"{k}: {by_severity[k]}" for k in sorted(by_severity, key=_severity_rank)),
+        "By severity: "
+        + ", ".join(f"{k}: {by_severity[k]}" for k in sorted(by_severity, key=_severity_rank)),
         "",
         "Confirmed findings were reproduced against the live target with the "
         "recorded probes and reviewer assessment. Refuted findings did not "
@@ -309,8 +318,11 @@ def render_markdown(data, title=None, override=None):
             confirmation = confirmation_of(finding)
             if confirmation:
                 detail = describe(finding)
-                lines += [f"**Confirmation:** {CONFIRMATION_LABELS[confirmation]}"
-                          + (f" — {detail}" if detail else ""), ""]
+                lines += [
+                    f"**Confirmation:** {CONFIRMATION_LABELS[confirmation]}"
+                    + (f" — {detail}" if detail else ""),
+                    "",
+                ]
             if finding.get("evidence_ids"):
                 lines += ["**Evidence:** " + ", ".join(f"`{e[:12]}`" for e in finding["evidence_ids"]), ""]
     if data.get("coverage_gaps"):
@@ -351,9 +363,20 @@ def _blocks(data, title, override=None):
         (2, "Scope: " + ", ".join(data.get("origins") or []) or "Scope: not recorded"),
         (2, "Scanners: " + ", ".join(data.get("scans") or []) or "Scanners: not recorded"),
         (1, "Executive summary"),
-        (0, f"Findings: {len(findings)} - " + ", ".join(f"{by_verdict.get(v, 0)} {LABELS[v].lower()}" for v in ORDER)),
-        (0, "By severity: " + ", ".join(f"{k}: {by_severity[k]}" for k in sorted(by_severity, key=_severity_rank))),
-        (0, "Confirmed findings were reproduced against the live target. Refuted findings did not reproduce at verification time. Inconclusive findings could not be decided with the evidence the probes expose."),
+        (
+            0,
+            f"Findings: {len(findings)} - "
+            + ", ".join(f"{by_verdict.get(v, 0)} {LABELS[v].lower()}" for v in ORDER),
+        ),
+        (
+            0,
+            "By severity: "
+            + ", ".join(f"{k}: {by_severity[k]}" for k in sorted(by_severity, key=_severity_rank)),
+        ),
+        (
+            0,
+            "Confirmed findings were reproduced against the live target. Refuted findings did not reproduce at verification time. Inconclusive findings could not be decided with the evidence the probes expose.",
+        ),
     ]
     for verdict in ORDER:
         group = _sorted(findings, verdict)
@@ -362,7 +385,12 @@ def _blocks(data, title, override=None):
         blocks.append((1, f"{LABELS[verdict]} ({len(group)})"))
         for finding in group:
             blocks.append((2, str(finding.get("title") or "")))
-            blocks.append((0, f"Severity: {str(finding.get('severity') or '').upper()}  |  Asset: {finding.get('asset') or ''}"))
+            blocks.append(
+                (
+                    0,
+                    f"Severity: {str(finding.get('severity') or '').upper()}  |  Asset: {finding.get('asset') or ''}",
+                )
+            )
             if finding.get("rule"):
                 blocks.append((0, f"Rule: {finding['rule']}"))
             if finding.get("cwe"):
@@ -382,17 +410,35 @@ def _blocks(data, title, override=None):
     if data.get("gate_override"):
         forced = data["gate_override"]
         blocks.append((1, "Export override"))
-        blocks.append((0, "The wording and coverage gate refused this report and the export was forced. Reason given: " + forced["reason"]))
+        blocks.append(
+            (
+                0,
+                "The wording and coverage gate refused this report and the export was forced. Reason given: "
+                + forced["reason"],
+            )
+        )
         blocks += [(0, "- " + problem) for problem in forced["problems"]]
     blocks += [
         (1, "Method note"),
-        (0, "Verdicts are derived only from the supplied Argo report.json files; no new scan was run to produce this document."),
+        (
+            0,
+            "Verdicts are derived only from the supplied Argo report.json files; no new scan was run to produce this document.",
+        ),
     ]
     return blocks
 
 
-def _pdf_escape(text):
-    return text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+def _pdf_text(text):
+    return str(text).encode("cp1252", "replace")
+
+
+def _pdf_escape(data):
+    out = bytearray()
+    for byte in data:
+        if byte in (0x28, 0x29, 0x5C):
+            out.append(0x5C)
+        out.append(byte)
+    return bytes(out)
 
 
 def render_pdf(data, title=None, override=None):
@@ -409,36 +455,47 @@ def render_pdf(data, title=None, override=None):
             if y < 60:
                 pages.append(lines)
                 lines, y = [], 780.0
-            lines.append(f"BT /F{1 if level == 0 else 2} {size} Tf 56 {y:.1f} Td ({_pdf_escape(chunk)}) Tj ET")
+            lines.append((1 if level == 0 else 2, size, y, chunk))
             y -= size + 6
         y -= 8 if level else 2
     pages.append(lines)
-    objects = []
+
+    bodies = {}
     page_ids = []
-    for index, page_lines in enumerate(pages):
-        content_id = 3 + index * 2
-        page_id = 2 + index * 2
-        page_ids.append(page_id)
-        objects.append(
-            (page_id, f"<< /Type /Page /Parent 1 0 R /MediaBox [0 0 595 842] "
-             f"/Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents {content_id} 0 R >>")
+    next_id = 5
+    for page_lines in pages:
+        page_id, content_id = next_id, next_id + 1
+        next_id += 2
+        stream = b"\n".join(
+            b"BT /F%d %d Tf 56 %.1f Td (" % (font, size, line_y) + _pdf_escape(_pdf_text(chunk)) + b") Tj ET"
+            for font, size, line_y, chunk in page_lines
         )
-        stream = "\n".join(page_lines)
-        objects.append((content_id, f"<< /Length {len(stream.encode())} >>\nstream\n{stream}\nendstream"))
-    objects.append((1, "<< /Type /Catalog /Pages 6 0 R >>"))
-    objects.append((6, f"<< /Type /Pages /Kids [{' '.join(f'{i} 0 R' for i in page_ids)}] /Count {len(page_ids)} >>"))
-    objects.append((4, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"))
-    objects.append((5, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>"))
+        bodies[page_id] = (
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
+            b"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents %d 0 R >>" % content_id
+        )
+        bodies[content_id] = b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream"
+        page_ids.append(page_id)
+    bodies[1] = b"<< /Type /Catalog /Pages 2 0 R >>"
+    bodies[2] = (
+        b"<< /Type /Pages /Kids ["
+        + b" ".join(b"%d 0 R" % page_id for page_id in page_ids)
+        + b"] /Count %d >>" % len(page_ids)
+    )
+    bodies[3] = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+    bodies[4] = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>"
+
     out = bytearray(b"%PDF-1.4\n")
     offsets = {}
-    for object_id, body in sorted(objects):
+    for object_id in sorted(bodies):
         offsets[object_id] = len(out)
-        out += f"{object_id} 0 obj\n{body}\nendobj\n".encode()
+        out += b"%d 0 obj\n" % object_id + bodies[object_id] + b"\nendobj\n"
+    count = len(bodies)
     xref = len(out)
-    out += f"xref\n0 {max(offsets) + 1}\n0000000000 65535 f \n".encode()
-    for object_id in range(1, max(offsets) + 1):
-        out += f"{offsets.get(object_id, 0):010d} 00000 n \n".encode()
-    out += f"trailer\n<< /Size {max(offsets) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (count + 1)
+    for object_id in range(1, count + 1):
+        out += b"%010d 00000 n \n" % offsets[object_id]
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (count + 1, xref)
     return bytes(out)
 
 

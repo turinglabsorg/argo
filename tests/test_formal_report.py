@@ -1,33 +1,48 @@
 import json
+import re
 from pathlib import Path
 
-from argo.formal_report import generate, merge_reports, render_markdown, verdict_of
+from argo.formal_report import generate, merge_reports, render_markdown, render_pdf, verdict_of
 
 
 def _finding(state, **overrides):
     item = {
-        "id": "abc", "title": "CSP: Wildcard Directive", "severity": "medium",
-        "status": "suspected", "asset": "https://app.example/", "rule": "zap.10055",
-        "cwe": "CWE-693", "explanation": "Wildcard CSP.", "remediation": "Set an explicit allowlist.",
-        "evidence_ids": ["e" * 64], "verification": {"state": state, "explanation": "Probe evidence."},
+        "id": "abc",
+        "title": "CSP: Wildcard Directive",
+        "severity": "medium",
+        "status": "suspected",
+        "asset": "https://app.example/",
+        "rule": "zap.10055",
+        "cwe": "CWE-693",
+        "explanation": "Wildcard CSP.",
+        "remediation": "Set an explicit allowlist.",
+        "evidence_ids": ["e" * 64],
+        "verification": {"state": state, "explanation": "Probe evidence."},
     }
     item.update(overrides)
     return item
 
 
 def _report(run_id, findings, **overrides):
-    report = {"run_id": run_id, "engagement_id": "eng-1", "status": "complete",
-              "findings": findings, "web": {"origins": ["https://app.example"], "scans": ["web.zap"]}}
+    report = {
+        "run_id": run_id,
+        "engagement_id": "eng-1",
+        "status": "complete",
+        "findings": findings,
+        "web": {"origins": ["https://app.example"], "scans": ["web.zap"]},
+    }
     report.update(overrides)
     return report
 
 
 def test_latest_terminal_verdict_wins_and_pending_never_overwrites():
-    merged = merge_reports([
-        _report("1" * 32, [_finding("pending")]),
-        _report("2" * 32, [_finding("reproduced")]),
-        _report("3" * 32, [_finding("pending")]),
-    ])
+    merged = merge_reports(
+        [
+            _report("1" * 32, [_finding("pending")]),
+            _report("2" * 32, [_finding("reproduced")]),
+            _report("3" * 32, [_finding("pending")]),
+        ]
+    )
     assert [f["verdict"] for f in merged["findings"]] == ["reproduced"]
     assert merged["findings"][0]["_verdict_in"] == "2" * 32
 
@@ -47,7 +62,11 @@ def test_generate_writes_md_and_pdf(tmp_path):
     result = generate([first, second], tmp_path / "out", formats=("md", "pdf"), title="Formal test")
     assert result["findings"] == 1
     md = Path(result["md"]).read_text()
-    assert "# Formal test" in md and "Confirmed (reproduced)" in md and "Pending verification" not in md.split("## Findings")[1].split("###")[0]
+    assert (
+        "# Formal test" in md
+        and "Confirmed (reproduced)" in md
+        and "Pending verification" not in md.split("## Findings")[1].split("###")[0]
+    )
     pdf = Path(result["pdf"]).read_bytes()
     assert pdf.startswith(b"%PDF-1.4") and b"%%EOF" in pdf and b"Formal test" in pdf
 
@@ -60,9 +79,43 @@ def test_render_markdown_escapes_counts():
 def test_inherited_findings_from_a_later_block_keep_their_source_run():
     inherited = _finding("reproduced", id="cafebabe12345678")
     inherited["verified_in_run"] = "4" * 32
-    merged = merge_reports([
-        _report("5" * 32, [_finding("pending", id="cafebabe12345678")], inherited_findings=[inherited]),
-    ])
+    merged = merge_reports(
+        [
+            _report("5" * 32, [_finding("pending", id="cafebabe12345678")], inherited_findings=[inherited]),
+        ]
+    )
     assert [f["verdict"] for f in merged["findings"]] == ["reproduced"]
     assert merged["findings"][0]["_verdict_in"] == "4" * 32
     assert "Verified in run:** `" + "4" * 32 + "`" in render_markdown(merged)
+
+
+def _pdf_objects(pdf):
+    pattern = rb"(?ms)^(\d+) 0 obj\n(.*?)\nendobj\n"
+    return {int(match.group(1)): match.group(2) for match in re.finditer(pattern, pdf)}
+
+
+def test_pdf_multi_page_object_ids_are_unique_and_resolved():
+    findings = [
+        _finding("reproduced", id=f"f{index}", title=f"Finding {index}", explanation="Detail " * 60)
+        for index in range(12)
+    ]
+    pdf = render_pdf(_report("c" * 32, findings), title="Long formal report")
+    objects = _pdf_objects(pdf)
+    assert sorted(objects) == list(range(1, len(objects) + 1))
+    page_objects = [body for body in objects.values() if b"/Type /Page " in body]
+    assert len(page_objects) > 2
+    for body in page_objects:
+        content_id = int(re.search(rb"/Contents (\d+) 0 R", body).group(1))
+        assert objects[content_id].startswith(b"<< /Length ")
+        assert b"stream" in objects[content_id]
+        assert objects[int(re.search(rb"/F1 (\d+) 0 R", body).group(1))].startswith(b"<< /Type /Font ")
+        assert objects[int(re.search(rb"/F2 (\d+) 0 R", body).group(1))].startswith(b"<< /Type /Font ")
+    pages_body = next(body for body in objects.values() if b"/Type /Pages" in body)
+    assert b"/Count %d >>" % len(page_objects) in pages_body
+
+
+def test_pdf_text_is_single_byte_winansi():
+    pdf = render_pdf(_report("d" * 32, [_finding("reproduced", explanation="Parola — città — 100 %")]))
+    assert b"\x97" in pdf
+    assert "—".encode() not in pdf
+    render_pdf(_report("e" * 32, [_finding("reproduced", explanation="emoji \U0001f600")]))
