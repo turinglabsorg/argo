@@ -72,6 +72,9 @@ def _exchange(broker, credential, secret, preview_session=None):
                 "POST",
                 body=json.dumps({field: secret}),
                 idempotency_key=_exchange_idempotency(secret),
+                extra_headers=(
+                    {"X-Portal-Preview": preview_session} if preview_session else None
+                ),
             )
         except ScopeError:
             raise

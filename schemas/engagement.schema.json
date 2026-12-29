@@ -106,7 +106,10 @@
           "name": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$"},
           "hush_ref": {"type": "string", "pattern": "^hush:[A-Za-z0-9_.-]+$"},
           "origin": {"type": "string", "format": "uri", "pattern": "^https?://[^/?#@\\s]+$"},
-          "role": {"type": "string", "minLength": 1}
+          "role": {"type": "string", "minLength": 1},
+          "header": {"type": "string", "enum": ["Authorization", "X-Api-Key"]},
+          "auth": {"type": "string", "enum": ["header", "magic_link"]},
+          "preview_hush_ref": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"}
         }
       }
     }

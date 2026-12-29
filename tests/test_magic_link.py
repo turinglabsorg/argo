@@ -189,3 +189,22 @@ def test_preview_helper_exchanges_password_for_session():
         assert process.returncode == 0, process.stderr
         assert process.stdout.strip() == "preview-session"
         assert "preview-good" not in process.stdout + process.stderr
+
+
+def test_exchange_sends_preview_session_header():
+    from argo.contracts import CredentialRef
+    from argo.webauth_worker import _exchange
+
+    calls = []
+
+    class FakeBroker:
+        def request(self, url, method, **kwargs):
+            calls.append((url, method, kwargs))
+            return {"status": 200, "body": json.dumps({"accessToken": "access-issued"}).encode()}
+
+    credential = CredentialRef(
+        name="citizen", hush_ref="RAGUSAPASS_MAGIC", origin="https://app.example", role="citizen"
+    )
+    assert _exchange(FakeBroker(), credential, "magic-good", preview_session="preview-session") == "access-issued"
+    assert calls[0][2]["extra_headers"] == {"X-Portal-Preview": "preview-session"}
+    assert _exchange(FakeBroker(), credential, "magic-good") == "access-issued"
