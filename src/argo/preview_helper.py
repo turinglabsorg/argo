@@ -1,0 +1,53 @@
+"""Preview-gate login helper, run only through Hush.
+
+Reads the gate password from ARGO_PREVIEW_PASSWORD (injected by Hush, never
+printed), exchanges it for the X-Portal-Preview session on the credential's
+origin, and prints only that session token to stdout. The caller keeps it in
+memory and never forwards it to the controller or evidence.
+"""
+
+import json
+import os
+import sys
+
+from argo.contracts import Engagement
+from argo.network import HTTPBroker
+from argo.scope import ScopeError
+
+
+def main():
+    password = os.environ.pop("ARGO_PREVIEW_PASSWORD", "")
+    try:
+        data = json.loads(sys.stdin.buffer.read(1024 * 1024))
+        engagement = Engagement.model_validate(data["engagement"])
+        credential = next(
+            (item for item in engagement.credential_refs if item.name == data["credential"]), None
+        )
+        if credential is None or not credential.preview_hush_ref:
+            raise ScopeError("No preview credential configured")
+        if not password:
+            raise ValueError("Preview password is empty or unavailable")
+        broker = HTTPBroker(engagement)
+        response = broker.request(
+            credential.origin + "/api/preview/login",
+            "POST",
+            body=json.dumps({"password": password}),
+            idempotency_key="preview-" + __import__("hashlib").sha256(password.encode()).hexdigest()[:24],
+        )
+        if response["status"] not in {200, 201}:
+            raise ScopeError("Preview login failed")
+        parsed = json.loads(response["body"].decode("utf-8", errors="replace"))
+        session = parsed.get("session") if isinstance(parsed, dict) else None
+        if not isinstance(session, str) or not session:
+            raise ScopeError("Preview login returned no session")
+        print(session)
+    except ScopeError as exc:
+        print(json.dumps({"error": str(exc)}), file=sys.stderr)
+        sys.exit(1)
+    except Exception:
+        print(json.dumps({"error": "Preview login failed"}), file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

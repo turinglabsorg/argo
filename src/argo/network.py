@@ -82,7 +82,7 @@ class HTTPBroker:
                 raise ScopeError("Invalid injected headers")
             for name, value in extra_headers.items():
                 if (
-                    name not in {"Authorization", "X-Api-Key"}
+                    name not in {"Authorization", "X-Api-Key", "X-Portal-Preview"}
                     or not isinstance(value, str)
                     or not 1 <= len(value) <= 4096
                     or any(character in value for character in "\r\n\x00")

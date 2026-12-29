@@ -61,6 +61,8 @@ class CredentialRef(Contract):
     origin: str
     role: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,31}$")
     header: Literal["Authorization", "X-Api-Key"] = "Authorization"
+    auth: Literal["header", "magic_link"] = "header"
+    preview_hush_ref: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 
 class MatrixCheck(Contract):
