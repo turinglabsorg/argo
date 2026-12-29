@@ -1,3 +1,8 @@
+> Historical record. Local model aliases, the model installer and the bundled reviewers were removed
+> on December 29, 2026: Argo now runs every role on an inference endpoint the operator configures.
+> The evidence below documents the runs as they were executed, including their model names and
+> settings, and does not describe the current default behaviour.
+
 # Project editing and model endpoints — 2026-09-07
 
 Version 0.3 changes the default to a writable project mount and adds coding-provider selection in the TUI. The previous validation record below describes the older disposable-only behavior.

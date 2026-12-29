@@ -27,7 +27,6 @@ from textual.widgets import (
 from argo.advisories import load_mode, save_mode
 from argo.agent import import_sources, restore, run_agent
 from argo.agent_findings import load_agent_findings
-from argo.agent_models import ANALYST, QWEN, REVIEWER, SPECIALISTS
 from argo.chat import answer, display_text
 from argo.config import resolve
 from argo.context_budget import ModelLimits
@@ -40,7 +39,7 @@ from argo.model_activity import review_text
 from argo.model_dialog import ModelDialog
 from argo.providers import SETTINGS, load_settings, model_limits
 from argo.scope import authorize, check_authorization, digest, load, normalize, save
-from argo.services import CYBER_MODELS, demo, doctor, run_path
+from argo.services import demo, doctor, run_path
 from argo.workspace import project_directory
 
 COMMANDS = [
@@ -78,11 +77,11 @@ COMMANDS = [
 ]
 HELP = """Project agent      Type a task, or /agent TASK
 CVE intelligence   /cve connected | offline (no argument: status)
-Coding model       /model or F2 (local / OpenAI / Anthropic)
+Coordinator model  /model or F2 (Ollama / OpenAI / Anthropic)
 All models         /models or F3 (roles, activity and live responses)
 Mounted project    /workspace [PATH]
 Test database      /test-db [mongodb | off]
-Local reviews      /reviews [on | off] (this session)
+Model reviews      /reviews [on | off] (this session)
 Audit only         /audit [on | off] (this session; findings and report, no production edits)
 Disposable mode    /isolated
 Import project     /import /path/to/project
@@ -103,7 +102,7 @@ Browse past runs   /runs
 Open a past run    /resume RUN_ID
 Read report        /report
 Inspect evidence   /evidence [EVIDENCE_ID]
-Chat model         /model foundation | vulnllm
+Chat model         /model ROLE (configured specialist role)
 Service readiness  /doctor
 Cancel work        /stop or Escape
 
@@ -112,7 +111,7 @@ dedicated tests, and may repair production source unless /audit on. It runs Pyth
 and Bandit, and consults approved MCP tools through a separate broker.
 The launch directory is mounted read/write: changes go directly into your project.
 /isolated selects a disposable workspace. /import copies sources into that mode.
-/model chooses the coding endpoint and model. /diff shows changes already made.
+/model chooses the coordinator endpoint. /diff shows changes already made.
 Tab completes commands. Up/down recall prompts. Reports and code are saved locally."""
 
 LOGO = r"""    _    ____   ____  ___
@@ -293,24 +292,25 @@ class ArgoApp(App):
         self.report_data = None
         self.current_run = None
         self.selected_finding = None
-        self.model = CYBER_MODELS[0]
+        self.settings = load_settings(settings_path)
+        self.card_roles = ["coordinator", "coder", "reviewer", *self.settings.specialists]
+        self.chat_model = next(iter(self.settings.specialists), None)
+        self.chat_profile = None
         self.history = []
         self.busy = False
         self.leaving = False
         self.cancel_event = threading.Event()
         self.transcript = []
         self.streaming = None
-        self.ready_models = set()
-        self.ollama_status = "checking"
         self.agent_seed = {}
         self.agent_profile = default_profile()
         self.agent_mcp = True
         self.test_database = "off"
-        self.skip_local_reviews = False
+        self.skip_reviews = False
         self.audit_only = False
         self.project = Path.cwd().resolve() if project is ... else project
         self.settings_path = settings_path
-        self.coding = load_settings(settings_path).coding
+        self.coding = self.settings.coordinator
         self.inference = None
         self.follow_path = None
         self.follow_offset = 0
@@ -336,8 +336,8 @@ class ArgoApp(App):
                         yield Static(Text.assemble((LOGO + "\n\n", "bold #83cec6"), ("Review code. Apply fixes. Verify with Python tests.\n", "bold"), ("Describe what you want to investigate or change.\n\n", "#b4abaa"), ("F2 Settings   F3 Models   /workspace Project   /help", "#83cec6")), id="welcome")
                 with TabPane("Models", id="models-tab"):
                     with VerticalScroll(id="models-feed"):
-                        yield Static("All model roles · live responses from local analysis", classes="muted")
-                        for role in ("coding", *SPECIALISTS):
+                        yield Static("All model roles · live responses from configured endpoints", classes="muted")
+                        for role in self.card_roles:
                             with Vertical(classes="model-card"):
                                 yield Static("", id=role + "-identity", classes="model-identity", markup=False)
                                 yield Static("", id=role + "-activity", classes="model-state", markup=False)
@@ -363,7 +363,7 @@ class ArgoApp(App):
                 yield Static("No engagement loaded", id="scope-summary", markup=False)
                 yield Button("New audit", id="new-audit")
                 yield Static("MODELS", classes="sidebar-title")
-                yield Static("Foundation-Sec · 8B\nChecking local models…", id="model-summary", markup=False)
+                yield Static("Configured endpoints", id="model-summary", markup=False)
                 yield Button("All models · F3", id="all-models")
                 yield Static("ACTIVITY", classes="sidebar-title")
                 yield Static("Ready", id="activity", markup=False)
@@ -388,7 +388,8 @@ class ArgoApp(App):
         self.announce_inference()
         self.refresh_models()
         self.check_services()
-        self.check_model_limits(self.coding)
+        if self.coding:
+            self.check_model_limits(self.coding)
         self.action_prompt()
         self.set_interval(1, self.refresh_model_wait)
 
@@ -444,18 +445,22 @@ class ArgoApp(App):
         self.ui("#stop-audit", Button).disabled = not self.busy
 
     def refresh_models(self):
+        profiles = self.role_profiles()
         rows = []
-        for role, model, label in self.model_roles():
-            local = role != "coding" or self.coding.protocol == "ollama"
-            availability = ("Installed locally" if model in self.ready_models else ("Not installed" if self.ollama_status == "ready" else "Ollama " + self.ollama_status)) if local else "Configured endpoint"
+        labels = {"coordinator": "Coordinator", "coder": "Coder", "reviewer": "Finding & fix reviewer"}
+        for role in self.card_roles:
+            profile = profiles.get(role)
+            model = profile.model if profile else "not configured"
+            label = labels.get(role, "Specialist · " + role)
+            availability = f"{profile.name} · {profile.protocol} · {profile.base_url}" if profile else "Not configured"
             activity = self.model_activity.get(model, {})
             state = activity.get("state", "Not used in this run")
             stage = activity.get("stage", "")
             status = state + (" · " + stage if stage else "")
-            title = self.model_label(model)
+            title = self.model_label(model) if profile else "Not configured"
             rows.append(label.upper() + "\n" + title + "\n" + status)
-            if role == "coding" and self.coding_limits:
-                status += f"\nContext: {self.coding_limits.context_window:,} tokens · Output ceiling: {self.coding.max_tokens or self.coding_limits.max_output_tokens or 'automatic'}\n{self.coding_limits.source}"
+            if role == "coordinator" and self.coding_limits and profile:
+                status += f"\nContext: {self.coding_limits.context_window:,} tokens · Output ceiling: {profile.max_tokens or self.coding_limits.max_output_tokens or 'automatic'}\n{self.coding_limits.source}"
                 if activity.get("context"):
                     context = activity["context"]
                     status += f"\nInput estimate: {context['estimated_input_tokens']:,} tokens · Auto-compacts: {context['compactions']}"
@@ -492,17 +497,31 @@ class ArgoApp(App):
         for note in selected.gaps():
             self.say("ARGO", note)
 
-    def reviewer_model(self, role, default):
+    def role_profiles(self):
         selected = self.inference
-        profile = selected.reviewers.get(role) if selected else None
-        return profile.model if profile else default
+        if selected:
+            return selected.roles()
+        settings = load_settings(self.settings_path)
+        return {"coordinator": settings.coordinator, "coder": settings.coder, "reviewer": settings.reviewer, **settings.specialist_profiles}
 
     def model_roles(self):
-        coding = self.inference.coding.model if self.inference else self.coding.model
-        return [("coding", coding, "Coding & coordination"), ("foundation", self.reviewer_model("foundation", ANALYST), "Security analysis"), ("vulnllm", self.reviewer_model("vulnllm", REVIEWER), "Vulnerability review"), ("qwen", self.reviewer_model("qwen", QWEN), "Finding & fix review · experimental")]
+        profiles = self.role_profiles()
+        labels = {"coordinator": "Coordinator", "coder": "Coder", "reviewer": "Finding & fix reviewer"}
+        roles = []
+        for role in ("coordinator", "coder", "reviewer"):
+            profile = profiles.get(role)
+            roles.append((role, profile.model if profile else "not configured", labels[role]))
+        for role, profile in profiles.items():
+            if role in {"coordinator", "coder", "reviewer"} or profile is None:
+                continue
+            roles.append((role, profile.model, "Specialist · " + role))
+        return roles
 
     def model_label(self, model):
-        return {ANALYST: "Foundation-Sec 8B", REVIEWER: "VulnLLM-R 7B", QWEN: "Qwen3.8 27B", "meta/muse-spark-1.3-contributor": "Muse Spark 1.3 Contributor"}.get(model, model.rsplit("/", 1)[-1])
+        for profile in self.role_profiles().values():
+            if profile and profile.model == model:
+                return profile.name
+        return str(model).rsplit("/", 1)[-1]
 
     @work(thread=True, exit_on_error=False)
     def check_model_limits(self, profile):
@@ -520,8 +539,6 @@ class ArgoApp(App):
         self.call_from_thread(self.service_result, status)
 
     def service_result(self, status):
-        self.ready_models = {m["name"] for m in status["ollama"].get("local_models", [])}
-        self.ollama_status = status["ollama"].get("status", "unavailable")
         self.refresh_models()
 
     def open_case(self, path):
@@ -615,8 +632,8 @@ class ArgoApp(App):
                 if args:
                     if args[0] not in {"on", "off"}:
                         raise ValueError("Use /reviews on or /reviews off")
-                    self.skip_local_reviews = args[0] == "off"
-                self.say("ARGO", "Local reviews: " + ("off · Qwen skipped; runtime tests remain required" if self.skip_local_reviews else "on · Qwen finding/fix review required"))
+                    self.skip_reviews = args[0] == "off"
+                self.say("ARGO", "Model reviews: " + ("off · reviewer skipped; runtime tests remain required" if self.skip_reviews else "on · reviewer finding/fix assessment required"))
             elif command == "/audit" and len(args) <= 1:
                 if args:
                     if args[0] not in {"on", "off"}:
@@ -673,10 +690,13 @@ class ArgoApp(App):
                 previous = self.current_run if command == "/retest" else None
                 if command == "/retest" and not previous:
                     raise ValueError("Load a previous run with /resume RUN_ID first")
+                profiles = [] if "--no-model" in args else [profile for profile in self.role_profiles().values() if profile and profile.name in load_settings(self.settings_path).specialists.values()]
+                if "--no-model" not in args and not profiles:
+                    raise ValueError("No specialist roles are configured; set one with argo models --set-role NAME PROFILE or use --no-model")
                 self.begin("Starting " + command[1:])
                 self.audit(
                     command,
-                    [] if "--no-model" in args else CYBER_MODELS,
+                    profiles,
                     "--no-scanners" not in args,
                     previous,
                 )
@@ -713,13 +733,15 @@ class ArgoApp(App):
                         self.current_run / "evidence" / f"{identity}.json", json.dumps(evidence, indent=2)
                     )
                 )
-            elif command == "/model" and len(args) == 1 and args[0] in {"foundation", "vulnllm"}:
-                self.model = CYBER_MODELS[args[0] == "vulnllm"]
+            elif command == "/model" and len(args) == 1:
+                profiles = self.role_profiles()
+                if args[0] not in profiles or profiles[args[0]] is None:
+                    raise ValueError("Unknown role. Configured roles: " + ", ".join(sorted(profiles)))
+                self.chat_model = args[0]
                 self.refresh_models()
-                self.check_services()
-                self.say("ARGO", "Chat model: " + self.model)
+                self.say("ARGO", "Chat model: " + profiles[args[0]].model)
             elif command == "/doctor":
-                self.begin("Checking local services")
+                self.begin("Checking services")
                 self.show_doctor()
             else:
                 raise ValueError("Unknown command or invalid arguments. /help lists supported commands.")
@@ -781,7 +803,7 @@ class ArgoApp(App):
             compact = data["compact"]
             self.say("ARGO", f"Auto-compact saved: {compact['before_tokens']:,} → {compact['after_tokens']:,} estimated tokens. Latest results and tool evidence retained.")
         if data.get("model"):
-            if data.get("limits") and data["model"] == self.coding.model:
+            if data.get("limits") and self.coding is not None and data["model"] == self.coding.model:
                 self.coding_limits = ModelLimits.model_validate(data["limits"])
             if data.get("context"):
                 self.model_activity.setdefault(data["model"], {})["context"] = data["context"]
@@ -848,7 +870,7 @@ class ArgoApp(App):
                 else run(
                     self.engagement,
                     self.state_root,
-                    models=models,
+                    profiles=models,
                     scanners=scanners,
                     retest=previous,
                     **options,
@@ -877,6 +899,9 @@ class ArgoApp(App):
                 self.project = project_directory(self.project)
         except ValueError as exc:
             self.say("ERROR", str(exc))
+            return
+        if self.coding is None:
+            self.say("ERROR", "No coordinator endpoint is configured. Press F2 to add one.")
             return
         self.begin("Starting agent · " + self.coding.model)
         self.agent_work(prompt)
@@ -907,7 +932,7 @@ class ArgoApp(App):
                 "engagement": self.engagement if self.engagement is not None and (
                     self.engagement.actions.web_observe or self.engagement.actions.web_validate
                 ) else None,
-                "skip_local_reviews": self.skip_local_reviews,
+                "skip_reviews": self.skip_reviews,
                 "audit_only": self.audit_only,
                 "cancelled": self.cancel_event.is_set,
                 "on_progress": lambda data: self.call_from_thread(self.progress, data),
@@ -953,20 +978,24 @@ class ArgoApp(App):
                     except (OSError, ValueError):
                         evidence.append({"id": identity, "status": "unavailable or integrity check failed"})
             context["evidence"] = evidence[:4]
-        self.begin("Preparing response · " + self.model_label(self.model))
-        self.model_update(self.model, "Advisory response")
-        self.streaming = self.say(self.model_label(self.model), "Preparing response…")
-        self.chat(prompt, context)
+        profile = self.role_profiles().get(self.chat_model)
+        if profile is None:
+            raise ValueError("No specialist role is configured for advisory chat. Add one with argo models --set-role NAME PROFILE")
+        self.chat_profile = profile
+        self.begin("Preparing response · " + profile.name)
+        self.model_update(profile.model, "Advisory response")
+        self.streaming = self.say(profile.name, "Preparing response…")
+        self.chat(prompt, context, profile)
 
     def check_cancelled(self):
         if self.cancel_event.is_set():
             raise Cancelled("Cancellation requested")
 
     @work(thread=True, exit_on_error=False)
-    def chat(self, prompt, context):
+    def chat(self, prompt, context, profile):
         try:
             response = answer(
-                self.model,
+                profile,
                 prompt,
                 self.history,
                 context,
@@ -978,9 +1007,10 @@ class ArgoApp(App):
             self.call_from_thread(self.task_failed, display_text(str(exc)))
 
     def chat_update(self, text):
-        if self.streaming and text:
-            self.streaming.update(Text.assemble((self.model_label(self.model) + "\n", "bold #83cec6"), display_text(text)))
-            self.model_activity[self.model]["text"] = display_text(text)
+        if self.streaming and text and self.chat_profile is not None:
+            model = self.chat_profile.model
+            self.streaming.update(Text.assemble((self.model_label(model) + "\n", "bold #83cec6"), display_text(text)))
+            self.model_activity.setdefault(model, {})["text"] = display_text(text)
             self.refresh_models()
             self.ui("#conversation", VerticalScroll).scroll_end(animate=False)
 
@@ -991,7 +1021,7 @@ class ArgoApp(App):
             {"role": "user", "content": prompt},
             {"role": "assistant", "content": response},
         ]
-        self.set_status("Ready · " + self.model)
+        self.set_status("Ready · " + (self.chat_profile.model if self.chat_profile else ""))
         self.finish()
 
     def refresh_findings(self):
@@ -1159,7 +1189,7 @@ class ArgoApp(App):
                 if item.get("tool") == "security.review":
                     analyses.append(read_evidence(path, item["evidence_id"])["data"]["result"])
             recorded_models = {analysis.get("model") for analysis in analyses}
-            for model in SPECIALISTS.values():
+            for model in ((report.get("models") or {}).get("specialists") or {}).values():
                 if model not in recorded_models:
                     errors = [gap.removeprefix(model + ": ") for gap in report.get("coverage_gaps", []) if gap.startswith(model + ": ")]
                     if errors:
@@ -1177,8 +1207,8 @@ class ArgoApp(App):
             self.refresh_findings()
             self.refresh_case()
             if report.get("kind") == "isolated_agent":
-                if report.get("local_reviews") == "skipped_by_operator":
-                    self.say("ARGO", "This run skipped local reviews by operator choice. No Qwen approval.")
+                if report.get("reviews") == "skipped_by_operator":
+                    self.say("ARGO", "This run skipped model reviews by operator choice. No reviewer approval.")
                 if report.get("project"):
                     self.agent_seed = {}
                     self.ui("#views", TabbedContent).active = "chat-tab"
@@ -1230,9 +1260,13 @@ class ArgoApp(App):
         if profile:
             self.coding = profile
             self.coding_limits = None
+            self.inference = None
+            self.settings = load_settings(self.settings_path)
+            if self.chat_model is None:
+                self.chat_model = next(iter(self.settings.specialists), None)
             self.check_model_limits(profile)
             self.refresh_models()
-            self.say("ARGO", f"Coding and coordination: {profile.model}\n{profile.protocol} · {profile.base_url}\nSaved for subsequent tasks. Project selection is unchanged.")
+            self.say("ARGO", f"Coordinator: {profile.model}\n{profile.protocol} · {profile.base_url}\nSaved for subsequent tasks. Project selection is unchanged.")
         self.action_prompt()
 
     def action_help(self):

@@ -52,7 +52,7 @@ def test_openrouter_final_usage_chunk_and_origin_scoped_session(monkeypatch):
     client = httpx.Client
     monkeypatch.setattr(providers.httpx, 'Client', lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs))
     for base in ('https://openrouter.ai/api/v1', 'https://openrouter.ai:443/api/v1', 'https://api.openai.com/v1', 'https://openrouter.ai.example.org/v1', 'http://openrouter.ai/api/v1', 'https://openrouter.ai:8443/api/v1'):
-        profile = CodingProfile(protocol='openai', base_url=base)
+        profile = CodingProfile(name='Fixture', protocol='openai', base_url=base, model='fixture-model')
         exchange(profile, 'models', session_id='argo-fixture-coordination')
         assert 'x-session-id' not in requests[-1].headers
         assert exchange(profile, 'generate', [], SCHEMA, session_id='argo-fixture-coordination', on_usage=events.append) == {'ok': True}
@@ -63,7 +63,7 @@ def test_openrouter_final_usage_chunk_and_origin_scoped_session(monkeypatch):
         assert events[-1]['cached_tokens'] == 800
     assert len(events) == 6
     with pytest.raises(ValueError, match='session identifier'):
-        exchange(CodingProfile(protocol='openai', base_url='https://openrouter.ai/api/v1'), 'generate', [], SCHEMA, session_id='bad\nheader')
+        exchange(CodingProfile(name='Fixture', protocol='openai', base_url='https://openrouter.ai/api/v1', model='fixture-model'), 'generate', [], SCHEMA, session_id='bad\nheader')
 
 
 def test_anthropic_cache_counts_are_part_of_total_input_and_not_double_counted():
@@ -106,7 +106,7 @@ def test_hush_parent_forwards_session_and_observes_usage_before_error(monkeypatc
 
     monkeypatch.setattr(providers, 'command', command)
     with pytest.raises(ProviderResponseError, match='truncated'):
-        request(CodingProfile(credential='fixture'), 'generate', [], SCHEMA, session_id='argo-fixture-coding', on_usage=events.append)
+        request(CodingProfile(name='Fixture', base_url='https://example.invalid/v1', model='fixture-model', credential='fixture'), 'generate', [], SCHEMA, session_id='argo-fixture-coding', on_usage=events.append)
     assert events == [{'cached_tokens': 800, 'prompt_tokens': 1000}]
 
 
@@ -145,7 +145,7 @@ def test_agent_persists_usage_without_putting_metrics_in_model_context(tmp_path,
         {'action': 'finish', 'parameters': {'summary': 'Read the notes. No changes.'}},
     ]
     with endpoint('openai', replies=replies, usage=USAGE) as (profile, requests):
-        result = run_agent('Read notes.txt and finish.', tmp_path / 'runs', seed={'notes.txt': 'Synthetic fixture'}, coding=profile, use_mcp=False)
+        result = run_agent('Read notes.txt and finish.', tmp_path / 'runs', seed={'notes.txt': 'Synthetic fixture'}, coordinator=profile, use_mcp=False)
     assert result['status'] == 'complete', result
     root = Path(result['report']).parent
     report = json.loads((root / 'report.json').read_text())

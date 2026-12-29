@@ -4,6 +4,8 @@ from argo.agent_models import apply_patches, edit, edit_request
 from argo.context_budget import estimate_tokens
 from argo.providers import CodingProfile
 
+FIXTURE = CodingProfile(name="Fixture", protocol="openai", base_url="http://127.0.0.1:9", model="fixture")
+
 
 def test_apply_patches_replaces_a_unique_snippet_and_preserves_json_identifiers():
     original = "const app = express();\napp.use(express.json());\napp.listen(3000);\n"
@@ -39,7 +41,7 @@ def test_coder_applies_unique_patches_without_rewriting_the_file(monkeypatch):
         return {"files": [{"path": "app.js", "edits": [{"old_text": "app.listen(3000);", "new_text": "app.listen(8080);"}]}]}
 
     monkeypatch.setattr("argo.agent_models.structured", respond)
-    result = edit("Listen on 8080", ["app.js"], {"app.js": original})
+    result = edit("Listen on 8080", ["app.js"], {"app.js": original}, profile=FIXTURE)
     assert "express.json()" in result["app.js"]
     assert result["app.js"].endswith("app.listen(8080);\n")
 
@@ -48,6 +50,7 @@ def test_coder_forces_prompt_output_mode_for_source_edits(monkeypatch):
     captured = {}
 
     def respond(model, messages, *args, **kwargs):
+        captured["profile"] = model
         captured.update(kwargs)
         return {"files": [{"path": "app.py", "edits": [{"old_text": "value = 1", "new_text": "value = 2"}]}]}
 

@@ -46,7 +46,7 @@ def test_fixture_reset_is_empty_preserves_files_and_requires_explicit_selection(
         {'action': 'finish', 'parameters': {'summary': 'The same fixture probe passes before and after reset'}},
     ]
     with endpoint('openai', replies=actions, metadata={'context_length': 131072}) as (coding, _):
-        result = run_agent('Check isolated fixture reset', tmp_path / 'runs', seed={'probe.py': probe}, coding=coding, use_mcp=False, test_database='mongodb', max_steps=4)
+        result = run_agent('Check isolated fixture reset', tmp_path / 'runs', seed={'probe.py': probe}, coordinator=coding, use_mcp=False, test_database='mongodb', max_steps=4)
     assert result['status'] == 'complete', result
     assert (Path(result['report']).parent / 'code/probe.py').read_text() == probe
 

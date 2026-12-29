@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from test_providers import endpoint
+from test_providers import TEST_PROFILE, endpoint
 
 from argo.agent import run_agent
 from argo.evidence import LiveProgress, read_actions, read_live
@@ -30,12 +30,12 @@ def test_streaming_updates_refresh_the_snapshot_without_growing_the_action_log(t
     live.record(event("workspace.map"), status="running")
     for index in range(500):
         ticks.value += 0.5  # real streaming spreads over wall-clock time
-        live.record(event("security.review", "argo-qwen:27b", reasoning="token " * (index + 1), provisional=True))
+        live.record(event("security.review", "review-model", reasoning="token " * (index + 1), provisional=True))
     actions, offset = read_actions(run)
     assert [item["stage"] for item in actions] == ["step 1/712", "workspace.map"]
     assert (run / "actions.jsonl").stat().st_size < 2000
     snapshot = read_live(run)
-    assert snapshot["models"]["argo-qwen:27b"]["reasoning"].endswith("token ")
+    assert snapshot["models"]["review-model"]["reasoning"].endswith("token ")
     assert snapshot["actions"] == 2
     assert offset == (run / "actions.jsonl").stat().st_size
 
@@ -55,8 +55,8 @@ def test_snapshot_records_how_far_the_run_reached(tmp_path):
 
 def test_a_completed_finding_review_is_kept_as_an_action(tmp_path):
     live, run = published(tmp_path)
-    live.record(event("security.review", "argo-qwen:27b", text="partial", provisional=True))
-    live.record(event("security.review", "argo-qwen:27b", text="final answer", provisional=False))
+    live.record(event("security.review", "review-model", text="partial", provisional=True))
+    live.record(event("security.review", "review-model", text="final answer", provisional=False))
     actions, _ = read_actions(run)
     assert [item.get("text") for item in actions] == ["final answer"]
 
@@ -74,8 +74,8 @@ def test_followers_read_only_new_actions(tmp_path):
 
 def test_oversized_reasoning_is_truncated_before_publication(tmp_path):
     live, run = published(tmp_path)
-    live.record(event("security.review", "argo-qwen:27b", reasoning="x" * 40000, provisional=True))
-    assert len(read_live(run)["models"]["argo-qwen:27b"]["reasoning"]) == 16000
+    live.record(event("security.review", "review-model", reasoning="x" * 40000, provisional=True))
+    assert len(read_live(run)["models"]["review-model"]["reasoning"]) == 16000
 
 
 def test_live_progress_refuses_symlinked_and_missing_publications(tmp_path):
@@ -119,10 +119,7 @@ def test_validate_map_rejects_malformed_entries():
 
 
 async def attached(app, pilot):
-    for _ in range(100):
-        await pilot.pause(0.1)
-        if app.ollama_status != "checking":
-            break
+    await pilot.pause()
     app.attach(None)
     for _ in range(80):
         await pilot.pause(0.05)
@@ -158,10 +155,7 @@ async def test_attaching_without_a_running_run_is_refused(tmp_path):
     live.close("complete")
     app = ArgoApp(tmp_path)
     async with app.run_test(size=(140, 44)) as pilot:
-        for _ in range(100):
-            await pilot.pause(0.1)
-            if app.ollama_status != "checking":
-                break
+        await pilot.pause()
         with pytest.raises(ValueError, match="No run is currently publishing"):
             app.attach(None)
 
@@ -186,7 +180,7 @@ def test_the_operator_deadline_replaces_the_four_hour_ceiling(tmp_path, monkeypa
     with endpoint("openai", replies=actions) as (coding, _):
         result = run_agent(
             "Audit source after a long initial inventory", tmp_path, seed={"app.py": "value = 1"},
-            coding=coding, use_mcp=False, max_steps=4, on_progress=progress,
+            coordinator=coding, use_mcp=False, max_steps=4, on_progress=progress,
             intelligence_mode="connected", task_deadline=deadline,
         )
     assert result["status"] == ("complete" if accepted else "failed")
@@ -205,7 +199,7 @@ def test_a_real_run_publishes_its_actions_and_progress(tmp_path):
     with endpoint("openai", replies=actions) as (coding, _):
         result = run_agent(
             "Read the owned source", tmp_path, seed={"app.py": "value = 1"},
-            coding=coding, use_mcp=False, max_steps=3,
+            coordinator=coding, use_mcp=False, max_steps=3,
         )
     run = Path(result["report"]).parent
     recorded, _ = read_actions(run)
@@ -219,7 +213,7 @@ def test_a_real_run_publishes_its_actions_and_progress(tmp_path):
 
 def test_reviewers_receive_the_output_schema_in_the_prompt_text():
     """Ollama's format parameter is invisible to the model's own reasoning; state the schema too."""
-    from argo.agent_models import ANALYST, review_batch
+    from argo.agent_models import review_batch
 
     captured = {}
 
@@ -233,7 +227,7 @@ def test_reviewers_receive_the_output_schema_in_the_prompt_text():
     original = agent_models.review_response
     agent_models.review_response = fake_response
     try:
-        review_batch(ANALYST, {"app.py": "value = 1"}, lambda: None, None)
+        review_batch(TEST_PROFILE, {"app.py": "value = 1"}, lambda: None, None)
     finally:
         agent_models.review_response = original
     assert "suspected_findings" in captured["system"]
@@ -258,15 +252,6 @@ def test_large_project_guidance_requires_semantic_slices():
     assert "semantic dependency" in LARGE_PROJECT_GUIDANCE
     assert "configuration, settings" in LARGE_PROJECT_GUIDANCE
     assert "insufficient_context" in LARGE_PROJECT_GUIDANCE
-
-
-def test_every_specialist_reviewer_gets_a_usable_deadline():
-    """VulnLLM produced the best-calibrated analysis yet died on the shortest ceiling."""
-    from argo.agent_models import ANALYST, QWEN, REVIEWER, review_limits
-
-    for model in (ANALYST, REVIEWER, QWEN):
-        assert review_limits(model).deadline >= 1200, model
-    assert review_limits(REVIEWER).read_timeout >= 240
 
 
 def test_repeated_statements_of_one_issue_are_collapsed():
@@ -334,7 +319,7 @@ def test_review_prompt_guards_the_observed_false_positive_classes():
     original = agent_models.review_response
     agent_models.review_response = fake_response
     try:
-        agent_models.review_batch(agent_models.ANALYST, {"app.py": "value = 1"}, lambda: None, None)
+        agent_models.review_batch(TEST_PROFILE, {"app.py": "value = 1"}, lambda: None, None)
     finally:
         agent_models.review_response = original
     system = captured["system"]
@@ -345,7 +330,7 @@ def test_review_prompt_guards_the_observed_false_positive_classes():
 
 def test_configuration_travels_with_every_batch_of_its_slice():
     """Slicing put config beside its consumers; batching must not strand it again."""
-    from argo.agent_models import ANALYST, reference_files, review_batches
+    from argo.agent_models import ReviewLimits, reference_files, review_batches
 
     files = {
         "app/auth.py": "from jose import jwt\n" * 400,
@@ -355,7 +340,7 @@ def test_configuration_travels_with_every_batch_of_its_slice():
     reference, omitted = reference_files(files, 16384)
     assert sorted(reference) == ["app/config.py"]
     assert omitted == []
-    batches = review_batches(files, ANALYST, None, reference)
+    batches = review_batches(files, ReviewLimits(16384), None, reference)
     assert len(batches) > 1
     assert any("app/config.py" not in batch for batch in batches)
 
@@ -383,7 +368,7 @@ def test_reference_context_is_declared_outside_the_review_scope():
     agent_models.review_response = fake_response
     try:
         agent_models.review_batch(
-            agent_models.ANALYST, {"app/auth.py": "value = 1"}, lambda: None, None,
+            TEST_PROFILE, {"app/auth.py": "value = 1"}, lambda: None, None,
             reference={"app/config.py": 'algorithm = "HS256"'},
         )
     finally:
@@ -396,7 +381,7 @@ def test_reference_context_is_declared_outside_the_review_scope():
 
 def test_reference_context_does_not_distort_batch_coverage():
     """Reference copies are context, not reviewed content; coverage must still close."""
-    from argo.agent_models import ANALYST, reference_files, review_batches
+    from argo.agent_models import ReviewLimits, reference_files, review_batches
 
     files = {
         "app/auth.py": "from jose import jwt\n" * 400,
@@ -404,7 +389,7 @@ def test_reference_context_does_not_distort_batch_coverage():
         "app/dependencies.py": "def require(): pass\n" * 400,
     }
     reference, _ = reference_files(files, 16384)
-    batches = review_batches(files, ANALYST, None, reference)
+    batches = review_batches(files, ReviewLimits(16384), None, reference)
     covered = {path: 0 for path in files}
     for batch in batches:
         for path, source in batch.items():
@@ -430,7 +415,7 @@ def test_advisory_applicability_is_kept_out_of_source_findings():
     intelligence = {"advisories": [{"id": "a" * 16, "summary": "advisory"}]}
     try:
         agent_models.review_batch(
-            agent_models.ANALYST, {"app/config.py": "setting = 1"}, lambda: None, None, intelligence=intelligence,
+            TEST_PROFILE, {"app/config.py": "setting = 1"}, lambda: None, None, intelligence=intelligence,
         )
     finally:
         agent_models.review_response = original
@@ -510,37 +495,9 @@ def test_distinct_advisories_survive_the_prefix_rule():
     assert len(deduplicate(advisories)) == 2
 
 
-def test_a_thinking_reviewer_can_afford_its_reasoning_and_its_answer():
-    """Ollama counts thinking tokens in num_predict; an 8k first budget never reached the JSON."""
-    from argo.agent_models import ANALYST, QWEN, REVIEWER, review_limits
-
-    budgets = review_limits(QWEN).output_budgets
-    assert budgets[0] >= 16384, "observed Qwen reasoning alone exceeded the previous 8192 first budget"
-    assert list(budgets) == sorted(budgets)
-    for model in (ANALYST, REVIEWER):
-        assert review_limits(model).output_budgets[0] <= budgets[0]
-
-
-def test_the_qwen_context_still_covers_its_largest_output_budget():
-    from argo.agent_models import QWEN, review_context_window, review_limits
-
-    metadata = {"model_info": {"general.architecture": "qwen35", "qwen35.context_length": 262144}}
-    messages = [{"role": "system", "content": "Review"}, {"role": "user", "content": "value = 1"}]
-    schema = {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}
-    window = review_context_window(QWEN, messages, schema, metadata)
-    assert window >= review_limits(QWEN).output_budgets[-1]
-
-
-def test_raising_the_qwen_ceiling_would_shrink_what_it_can_review():
-    """output_budgets[-1] enters the context requirement; a larger ceiling turns reviews into blockers."""
-    from argo.agent_models import QWEN, review_limits
-
-    assert review_limits(QWEN).output_budgets[-1] == 16384
-
-
 def test_the_reference_never_outgrows_the_budget_it_must_fit_in():
     """Sizing the reference against the context window, not the batch budget, starved two reviewers."""
-    from argo.agent_models import ANALYST, batch_budget, reference_files, review_batches
+    from argo.agent_models import ReviewLimits, batch_budget, reference_files, review_batches
     from argo.context_budget import estimate_tokens
 
     files = {
@@ -549,21 +506,21 @@ def test_the_reference_never_outgrows_the_budget_it_must_fit_in():
         "app/auth.py": "from jose import jwt\n" * 200,
     }
     intelligence = {"advisories": [{"id": "a" * 16, "summary": "s" * 400, "details": "d" * 800} for _ in range(3)]}
-    budget = batch_budget(ANALYST, intelligence)
+    budget = batch_budget(ReviewLimits(16384), intelligence)
     reference, omitted = reference_files(files, budget)
     assert estimate_tokens(reference) < budget, "the reference must leave room for the code under review"
     assert omitted, "configuration that cannot fit must be named"
-    assert review_batches(files, ANALYST, intelligence, reference)
+    assert review_batches(files, ReviewLimits(16384), intelligence, reference)
 
 
 def test_a_controller_budget_error_names_its_cause():
     """The real message was replaced by a generic failure, hiding why two reviewers died."""
-    from argo.agent_models import local_model_error
+    from argo.agent_models import review_error
 
-    assert local_model_error(ValueError("CVE context is too large; select fewer advisory candidates")) == (
+    assert review_error(ValueError("CVE context is too large; select fewer advisory candidates")) == (
         "CVE context is too large; select fewer advisory candidates"
     )
-    assert local_model_error(RuntimeError("boom")) == "The local review failed before producing a valid answer."
+    assert review_error(RuntimeError("boom")) == "The reviewer failed before producing a valid answer."
 
 
 def test_redaction_preserves_fstring_placeholders_and_the_closing_quote():
@@ -619,7 +576,7 @@ def test_a_failed_compaction_ends_the_run_with_its_findings_instead_of_losing_th
     with endpoint("openai", replies=respond) as (coding, _):
         result = run_agent(
             "Audit the owned fixture", tmp_path, seed={"app.py": "value = 1"},
-            coding=coding, use_mcp=False, max_steps=6, skip_local_reviews=True,
+            coordinator=coding, use_mcp=False, max_steps=6, skip_reviews=True,
         )
     assert result["status"] == "incomplete", result
     assert result["findings"] >= 1, "findings collected before the failure must survive"

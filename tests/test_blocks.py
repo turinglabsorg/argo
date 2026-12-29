@@ -147,7 +147,7 @@ def test_verify_phase_carries_pending_findings_and_finishes_with_them(tmp_path, 
     actions = [{"action": "finish", "parameters": {"summary": "Carried findings remain for a further block."}}]
     with endpoint("openai", replies=actions) as (coding, _):
         result = run_agent(
-            "Verify carried findings", tmp_path, coding=coding, use_mcp=False, skip_local_reviews=True,
+            "Verify carried findings", tmp_path, coordinator=coding, use_mcp=False, skip_reviews=True,
             max_steps=2, phase="verify", carried_findings=[PENDING], engagement=engagement,
         )
     assert result["status"] == "complete", result

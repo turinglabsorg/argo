@@ -2,9 +2,9 @@
 
 Review code. Investigate security issues. Apply fixes and verify them.
 
-Argo is a terminal agent with specialist local security models and your choice of local or remote coding endpoint. It edits the project you open and executes Python and targeted Node.js security tests in Docker.
+Argo is a terminal agent for code review and authorized security testing. It edits the project you open and executes Python and targeted Node.js security tests in Docker. Every inference call goes to inference endpoints you configure: one coordinator, a coder, a mandatory reviewer and any named specialists, each pointed at the endpoint and model you choose.
 
-Launch Argo from a project directory: that directory is mounted read/write, and edits immediately change its files. F2 or /model selects any model ID through an Ollama, OpenAI-compatible or Anthropic-compatible endpoint. The selected model coordinates tools and writes code. By default, Qwen3.8 27B reviews each conclusive finding and its fix automatically. Foundation-Sec and VulnLLM provide additional security opinions; all three can also review source individually or in parallel.
+Launch Argo from a project directory: that directory is mounted read/write, and edits immediately change its files. F2 or /model adds endpoints and assigns roles. Argo ships no model, installs none and calls none by default: it only talks to the OpenAI-compatible, Anthropic-compatible or Ollama endpoints you name. By default the configured reviewer assesses every conclusive finding and its fix; specialists add further opinions on request.
 
 Code executes in a non-root, offline container with only the selected project mounted. Provider credentials, the Docker socket and other host directories are not mounted. Files inside the selected project are accessible to its code. A separate immutable broker connects to configured remote MCP tools.
 
@@ -12,7 +12,7 @@ Code executes in a non-root, offline container with only the selected project mo
 
 ## Install
 
-Requirements: Python 3.12+, uv and Docker. Native Ollama with `argo-qwen:27b` is required for conclusive finding verification and verified fixes, including with a remote coding endpoint. General coding tasks without findings can use a remote endpoint alone.
+Requirements: Python 3.12+, uv and Docker. Inference comes from endpoints you configure; Argo bundles no model and installs none.
 
     uv sync --frozen --dev
     uv run python scripts/install_worker.py
@@ -23,30 +23,39 @@ Install the terminal command with frozen dependency versions:
     uv export --frozen --no-dev --no-emit-project --format requirements-txt --output-file /tmp/argo-constraints.txt >/dev/null
     uv tool install --editable . --python 3.12 --constraints /tmp/argo-constraints.txt
 
-To install the local models, start Ollama and run:
+## Endpoints and roles
 
-    uv run python scripts/install_models.py
+Argo is model-agnostic: it never bundles weights, never downloads them and never assumes a port. Add one or more HTTP endpoints, then point each role at the endpoint and model it should use.
 
-To install or resume only the coder:
+| Role | Work |
+| --- | --- |
+| coordinator | plans the task and drives the tool loop |
+| coder | writes code and tests; follows the coordinator unless assigned separately |
+| reviewer | mandatory finding and fix review before a verdict is accepted |
+| specialist | any lowercase role name, assigned to an endpoint for extra source review |
 
-    uv run python scripts/install_models.py --model argo-coder:30b-a3b
+The TUI creates endpoint profiles, tests structured output and assigns the reviewer in F2 (or /model). The CLI covers endpoints and roles:
 
-The installer verifies the pinned GGUF hashes and can reuse a verified source blob already in native Ollama storage (`OLLAMA_MODELS` or `~/.ollama/models`). New downloads reserve room for four model-sized copies plus 5 GiB because Ollama conversion and validation can create temporary duplicates. The --parallel option accepts 1–32 download connections. Local aliases are defaults, not an allowlist for coding:
+    argo models                                                     # profiles and role assignments
+    argo models --add Review --url https://review.example/v1 --model review-model --protocol openai
+    argo models --set-role reviewer Review
+    argo models --set-role analyst Review                            # named specialist
+    argo models --add Review --context 131072                        # declare a context window the endpoint does not advertise
 
-| Alias | Model | Role |
-| --- | --- | --- |
-| argo-coder:30b-a3b | Qwen3-Coder-30B-A3B-Instruct, Unsloth Q4_K_M | Default coding and coordination |
-| argo-foundation-sec:8b | Foundation-Sec-8B-Reasoning, official Q4_K_M | Optional security analysis |
-| argo-vulnllm:7b | VulnLLM-R-7B, community Q4_K_M | Optional source review |
-| argo-qwen:27b | Qwen3.8-27B Heretic ARA, community Q4_K_M | Required finding/fix review; experimental model |
+The same configuration lives in ~/.argo/models.json:
 
-Install only the third reviewer with `uv run python scripts/install_models.py --model argo-qwen:27b`. It downloads a checksum-pinned 16.8 GB GGUF.
+    {
+      "profiles": [
+        {"name": "Coordinator", "protocol": "openai", "base_url": "https://endpoint.example/v1", "model": "coordinator-model"},
+        {"name": "Review", "protocol": "anthropic", "base_url": "https://review.example", "model": "review-model"}
+      ],
+      "roles": {"coordinator": "Coordinator", "coder": "Coordinator", "reviewer": "Review"},
+      "specialists": {"analyst": "Review"}
+    }
 
-Ask Argo to “review these files with all three local models in parallel” to use `security.review_all`, or name Qwen for an individual `security.review`. The reviewers receive the same read-only source snapshot; the selected coding model compares their responses and performs any authorized edits. Ollama may queue requests when memory is insufficient. Completed reviews are saved independently, including when another reviewer fails or is cancelled.
+Coordination, coding and review may share one endpoint or live on separate machines, so a reviewer can be a smaller model on a local server while the coordinator runs on a hosted one. No role carries a built-in default: a run without a coordinator endpoint refuses to start, and a conclusive verdict without a configured reviewer stays open.
 
-See [model provenance](config/models.lock.json). The legacy audit/chat commands retain local specialist adapters. Mandatory finding reviews run on this computer unless you select a different inference endpoint or reviewer profile; the selected coding provider never changes that choice on its own.
-
-## Choose your coding model
+## Configure an endpoint
 
 Run argo, press **F2** or enter **/model**, then select or create a profile. The main form contains only the connection essentials; **Advanced** contains profile naming, response format and token overrides:
 
@@ -70,46 +79,28 @@ For authentication, install [Hush](https://github.com/turinglabsorg/hush), impor
 
 ![Coding endpoint and model selection](docs/assets/model-settings.svg)
 
-## Choose where the reviewers run
+## Where the reviewers run
 
-By default every specialist runs against Ollama on `http://127.0.0.1:11434`. Two settings in
-`~/.argo/models.json` move that work elsewhere:
+Each role points at a loopback or a remote endpoint. Reviews sent to another machine leave this
+computer: every non-loopback role is recorded in the run policy fingerprint, named in the JSON and
+Markdown reports, printed in `argo doctor`, and added as a coverage gap stating that project source,
+test output and evidence were sent there. Credentials still come from Hush by name and are never
+written into settings.
 
-    {
-      "active": "Local",
-      "profiles": [
-        {"name": "Local", "protocol": "ollama", "base_url": "http://127.0.0.1:11434", "model": "argo-coder:30b-a3b"},
-        {"name": "Omen Qwen", "protocol": "ollama", "base_url": "http://100.64.0.9:11434", "model": "argo-qwen:27b"}
-      ],
-      "local_endpoint": "http://127.0.0.1:11434",
-      "local_context_limit": 65536,
-      "reviewers": {"qwen": "Omen Qwen"}
-    }
-
-`local_endpoint` moves every specialist that still uses the Ollama path, including discovery and the
-legacy chat commands. `reviewers` assigns an individual role (`qwen`, `foundation`, `vulnllm`) to any
-saved profile, so a reviewer can be an Ollama model on another machine or an OpenAI- or
-Anthropic-compatible endpoint serving any model, abliterated or not. A role without an entry keeps
-using `local_endpoint`.
-
-`local_context_limit` caps the context Argo requests from the Ollama reviewer path. Argo otherwise
-sizes Qwen's context from the capacity the model advertises, which can exceed what the device can
-actually allocate; a smaller device needs this ceiling so an oversized review returns a visible
-capacity blocker instead of exhausting the accelerator. Non-loopback endpoints also receive a longer
-connection timeout.
-
-Reviews sent to another machine leave this computer. Argo records the selected endpoint in the run
-policy fingerprint, names it in the JSON and Markdown reports, prints it in `argo doctor`, and adds a
-coverage gap stating that project source, test output and evidence were sent there. Credentials still
-come from Hush by name and are never written into settings.
+Endpoints that publish their context and output limits are sized from those values; otherwise Argo
+uses an explicitly labelled 16,384-token context, and F2 accepts an override when the endpoint needs
+one. Large specialist or reviewer payloads are split into source batches; cross-batch findings still
+require verification.
 
 ### Per-project configuration
 
 A project directory can select among the profiles you already defined, in `.argo/configs.json`:
 
     {
-      "coding": "Omen Qwen",
-      "reviewers": {"qwen": "Omen Qwen"}
+      "coordinator": "Coordinator",
+      "coder": "Review",
+      "reviewer": "Review",
+      "specialists": {"analyst": "Review"}
     }
 
 Values are names of profiles in `~/.argo/models.json`. A project file cannot define a base URL,
@@ -119,18 +110,17 @@ inference to an endpoint of its choosing, exfiltrate the source under review, or
 approvals for the mandatory review gate. Symlinked, oversized and malformed configurations are
 rejected. The TUI reports which project configuration it applied, and the run records it.
 
-
 ## Context and auto-compact
 
 Argo reads the selected model's limits from its API, caches them for five minutes and refreshes them at the start of each task. OpenRouter reports **1,048,576 context tokens** and **943,718 maximum completion tokens** for Muse Spark 1.3 Contributor (verified September 7, 2026). The output ceiling uses the advertised maximum and remaining context. The initial allowance scales with prompt size and the model window, growing on truncation without replaying tools; there is no fixed 2,000-token coordinator ceiling. F2 allows optional context/output overrides; leave both blank for automatic limits.
 
 Before each coordination request, Argo estimates token use from UTF-8 text and retains a 10% safety margin plus a response reserve. This is an estimate, not the provider's exact tokenizer count. At 90% of the input budget, auto-compact summarizes older history, retaining the original task, the deterministic completed-tool ledger and recent results. It saves a verified compaction record and context.json before the next action. Failed compaction does not discard history or replay tools. F3 shows the context limit, estimated use and compaction count.
 
-Endpoints that do not publish context limits use an explicitly labelled 16,384-token fallback; set an override in F2 when the endpoint requires it. Foundation-Sec and VulnLLM reviews use 16,384-token contexts; Qwen reviews start at 32,768 and grow to fit complete evidence, within the installed model capacity advertised by Ollama. These local allocations are independent of the coding provider context. Large specialist reviews are split into source batches; cross-batch findings still require verification. Foundation-Sec uses temperature 0.3 and allows up to 20 minutes per inference, with a separate two-minute idle timeout and immediate cancellation, so active reasoning can continue past the old five-minute cutoff.
+Endpoints that do not publish context limits use an explicitly labelled 16,384-token fallback; set an override in F2 when the endpoint requires it. Each role has its own context and output budget, independent of the coordinator's.
 
-If a local review still exhausts its expanded output allowance, Argo retries smaller source batches, with at most two subdivision levels. Successful batches are retained; a terminal failure preserves partial evidence and lists the paths still unreviewed. Transient local connection failures receive one retry. These retries repeat inference only and do not reapply edits or rerun tests.
+If a review still exhausts its expanded output allowance, Argo retries smaller source batches, with at most two subdivision levels. Successful batches are retained; a terminal failure preserves partial evidence and lists the paths still unreviewed. Transient connection failures receive one retry. These retries repeat inference only and do not reapply edits or rerun tests.
 
-Reports, summaries and evidence persist. A new task currently starts a new conversation over the selected project or restored files; /resume reopens results, including local model responses, and does not replay actions or automatically load old conversation memory.
+Reports, summaries and evidence persist. A new task currently starts a new conversation over the selected project or restored files; /resume reopens results, including saved model responses, and does not replay actions or automatically load old conversation memory.
 
 ## Edit the project you open
 
@@ -154,11 +144,11 @@ Every finding enters a mandatory verification queue. The coordinator creates a s
 
 After reproduction, Argo locks the original tests and helpers. It can repair the implementation, rerun the same regression and controls, and record `fixed` only when they all pass after a real source change. The Findings tab retains the original failing evidence alongside the passing retest. `project.tests` also runs an already installed Vitest suite; a failed, empty, skipped or outdated attempted suite blocks completion of an edit. Dependencies must be available for the Linux worker.
 
-`findings.verdict` automatically asks Qwen to assess the finding before accepting `reproduced` or `refuted`, then to compare original and repaired code before accepting `fixed`. Qwen receives the actual tests and runtime evidence. A missing, incomplete or dissenting review leaves verification open; an explicit blocker keeps the run incomplete. Generic source reviews cannot satisfy these checks. The Findings tab shows both assessments and evidence IDs, and Models shows live activity. Accepted reviews can be reused only for identical finding, verdict, test evidence and context; source changes require retesting and review. Model agreement adds scrutiny, not independent security certification.
+`findings.verdict` automatically asks the configured reviewer to assess the finding before accepting `reproduced` or `refuted`, then to compare original and repaired code before accepting `fixed`. The reviewer receives the actual tests and runtime evidence. A missing, incomplete or dissenting review leaves verification open; an explicit blocker keeps the run incomplete. Generic source reviews cannot satisfy these checks. The Findings tab shows both assessments and evidence IDs, and Models shows live activity. Accepted reviews can be reused only for identical finding, verdict, test evidence and context; source changes require retesting and review. Model agreement adds scrutiny, not independent security certification.
 
 The default mounted-project budget starts at 24 plus the visible file count (up to 256), then adds eight actions per finding, capped at 1,024; disposable fixtures retain the 24-action base; existing time, context and workspace limits still apply. `--max-steps` selects a strict 1–40 action cap instead. Exhausted limits preserve pending work in the report and never turn untested findings into a clean result.
 
-To work without local specialist inference, use `argo agent 'TASK' --skip-local-reviews`, or `/reviews off` before starting a TUI task. This explicitly skips Qwen finding/fix approval and removes all local specialist tools for that run. The selected coding profile still coordinates, authors tests and edits code; select a remote profile to keep coding inference off the computer. Runtime tests, unchanged regression/control requirements, source bindings and incomplete-finding checks remain enforced. Reports visibly record the skipped reviews and never imply Qwen approval. The CLI flag applies to one run; the TUI choice lasts for the current app session. `/reviews on` restores the default. Saved reports and model responses cannot change this setting.
+To work without reviewer approval, use `argo agent 'TASK' --skip-reviews` (alias `--skip-local-reviews`), or `/reviews off` before starting a TUI task. This explicitly skips reviewer finding/fix approval and removes specialist source reviews for that run. The coordinator still plans, authors tests and edits code. Runtime tests, unchanged regression/control requirements, source bindings and incomplete-finding checks remain enforced. Reports visibly record the skipped reviews and never imply reviewer approval. The CLI flag applies to one run; the TUI choice lasts for the current app session. `/reviews on` restores the default. Saved reports and model responses cannot change this setting.
 
 To let the isolated agent observe an authorized web target, pass its engagement: `argo agent 'TASK' --engagement ENGAGEMENT.json` (or authorize one with `/open` and `/authorize` in the TUI). Only an authored engagement with `web_observe` or `web_validate` enables `web.request` and `web.crawl`; every request leaves through the same broker as the legacy validation path, so origin scope, excluded routes, read-only methods, pinned addresses and request budgets apply. With `web_validate`, `web.nuclei` and `web.zap` also run digest-pinned curated scans whose traffic exits only through a broker proxy; missing, refused or failed scans are coverage gaps. See [scoped web tools](docs/isolated-agent.md#scoped-web-tools).
 
@@ -259,7 +249,7 @@ TUI /new, /open, /scope, /authorize, /run, /demo, /findings and /retest retain t
 
 ## Boundaries and verification
 
-The selected project is intentionally writable and visible to generated code. This is a development container, not a malware-analysis VM. General network scanning, write-oriented business-logic testing and cloud-account access are not enabled. Nuclei and ZAP baseline scans run only through the scoped broker when web validation is enabled; legacy HTTP checks use the same broker. With web validation, the operator may declare a read-only authorization matrix: each role is bound to one Hush credential for a single origin, requests exit through the same broker, and a denied row is reported only when an allowed control on the same method and path succeeds. Credential values stay inside a separate Hush child process and never enter model context, evidence or reports. Web findings from the matrix or the scanners stay suspected until the controller reproduces them with three fresh broker probes (positive control, negative control and the expected-secure-behavior regression) and Qwen approves the verdict; a fix is retested with the unchanged original probes. Reports separate confirmed findings, hypotheses, rejected findings and incomplete checks.
+The selected project is intentionally writable and visible to generated code. This is a development container, not a malware-analysis VM. General network scanning, write-oriented business-logic testing and cloud-account access are not enabled. Nuclei and ZAP baseline scans run only through the scoped broker when web validation is enabled; legacy HTTP checks use the same broker. With web validation, the operator may declare a read-only authorization matrix: each role is bound to one Hush credential for a single origin, requests exit through the same broker, and a denied row is reported only when an allowed control on the same method and path succeeds. Credential values stay inside a separate Hush child process and never enter model context, evidence or reports. Web findings from the matrix or the scanners stay suspected until the controller reproduces them with three fresh broker probes (positive control, negative control and the expected-secure-behavior regression) and the configured reviewer approves the verdict; a fix is retested with the unchanged original probes. Reports separate confirmed findings, hypotheses, rejected findings and incomplete checks.
 
 Static and model findings remain suspected until deterministic validation. Secret redaction is pattern-based, and local evidence hashes are not signed attestations. The adapters accept compatible protocols, not every proprietary vendor extension. Models must follow the requested JSON/tool contract; availability and task quality remain endpoint-dependent.
 

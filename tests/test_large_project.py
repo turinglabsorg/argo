@@ -173,7 +173,7 @@ def test_a_sliced_project_reaches_a_recorded_verdict(tmp_path, monkeypatch, vuln
                 "explanation": "A different actor may read the owner's data",
                 "remediation": "Compare owner and actor", "evidence_ids": [observed["evidence_id"]]}]}}
         if calls == 4:
-            return {"action": "security.review", "parameters": {"model": "qwen", "paths": ["module_00.py"]}}
+            return {"action": "security.review", "parameters": {"model": "deep", "paths": ["module_00.py"]}}
         if calls == 5:
             return {"action": "code.edit", "parameters": {"paths": list(tests), "instruction": "Write the regression and its controls against the real module"}}
         if calls == 6:
@@ -200,8 +200,8 @@ def test_a_sliced_project_reaches_a_recorded_verdict(tmp_path, monkeypatch, vuln
     window = {"context_length": 131072, "max_output_tokens": 32768}
     with endpoint("ollama", replies=lambda _: assessment) as (local, _), endpoint("openai", replies=respond, metadata=window) as (coding, _):
         result = run_agent("Audit this large project slice by slice", tmp_path / "runs", project=root,
-                           coding=coding, use_mcp=False, audit_only=True, max_steps=12, on_progress=progress,
-                           config=local_inference(local.base_url))
+                           coordinator=coding, use_mcp=False, audit_only=True, max_steps=12, on_progress=progress,
+                           config=local_inference(local))
     assert result["status"] == "complete", result
     run = Path(result["report"]).parent
     report = json.loads((run / "report.json").read_text())
@@ -243,14 +243,14 @@ def test_deferring_an_unbindable_claim_drains_the_queue_and_reopens_review(tmp_p
                 "remediation": "Confirm the route exists before repairing",
                 "evidence_ids": [observed["evidence_id"]]}]}}
         if calls == 3:
-            return {"action": "security.review", "parameters": {"model": "qwen", "paths": [second]}}
+            return {"action": "security.review", "parameters": {"model": "deep", "paths": [second]}}
         if calls == 4:
             return {"action": "findings.defer", "parameters": {
                 "finding_id": identity, "reason": "app/access.py defines no route; the claimed endpoint is absent",
                 "required_prerequisite": "A module that actually defines the endpoint the claim describes",
                 "evidence_ids": [evidence]}}
         if calls == 5:
-            return {"action": "security.review", "parameters": {"model": "qwen", "paths": [second]}}
+            return {"action": "security.review", "parameters": {"model": "deep", "paths": [second]}}
         return {"action": "finish", "parameters": {"summary": "One claim deferred, the next slice reviewed."}}
 
     def progress(event):
@@ -262,10 +262,9 @@ def test_deferring_an_unbindable_claim_drains_the_queue_and_reopens_review(tmp_p
     review = {"summary": "Reviewed", "suspected_findings": []}
     window = {"context_length": 131072, "max_output_tokens": 32768}
     with endpoint("ollama", replies=lambda _: review) as (local, _), endpoint("openai", replies=respond, metadata=window) as (coding, _):
-        monkeypatch.setattr("argo.inference.ENDPOINT", local.base_url)
         result = run_agent("Audit this large project slice by slice", tmp_path / "runs", project=root,
-                           coding=coding, use_mcp=False, audit_only=True, max_steps=8, on_progress=progress,
-                           config=local_inference(local.base_url))
+                           coordinator=coding, use_mcp=False, audit_only=True, max_steps=8, on_progress=progress,
+                           config=local_inference(local))
     # A deferred claim is honest incompleteness, not a clean result.
     assert result["status"] == "incomplete", result
     assert result["summary"] == "One claim deferred, the next slice reviewed."
@@ -322,7 +321,7 @@ def test_a_verified_slice_opens_the_next_one(tmp_path, monkeypatch):
         if calls == 7:
             return {"action": "workspace.focus", "parameters": {"paths": [second]}}
         if calls == 8:
-            return {"action": "security.review", "parameters": {"model": "qwen", "paths": [second]}}
+            return {"action": "security.review", "parameters": {"model": "deep", "paths": [second]}}
         return {"action": "finish", "parameters": {"summary": "Slice one verified; slice two reviewed, nothing suspected."}}
 
     def progress(event):
@@ -340,10 +339,9 @@ def test_a_verified_slice_opens_the_next_one(tmp_path, monkeypatch):
 
     window = {"context_length": 131072, "max_output_tokens": 32768}
     with endpoint("ollama", replies=reviewer) as (local, _), endpoint("openai", replies=respond, metadata=window) as (coding, _):
-        monkeypatch.setattr("argo.inference.ENDPOINT", local.base_url)
         result = run_agent("Audit this large project slice by slice", tmp_path / "runs", project=root,
-                           coding=coding, use_mcp=False, audit_only=True, max_steps=12, on_progress=progress,
-                           config=local_inference(local.base_url))
+                           coordinator=coding, use_mcp=False, audit_only=True, max_steps=12, on_progress=progress,
+                           config=local_inference(local))
     assert result["status"] == "complete", result
     run = Path(result["report"]).parent
     report = json.loads((run / "report.json").read_text())
@@ -421,8 +419,8 @@ def test_the_recorded_project_worker_runs_the_dedicated_tests(tmp_path, monkeypa
     window = {"context_length": 131072, "max_output_tokens": 32768}
     with endpoint("ollama", replies=lambda _: assessment) as (local, _), endpoint("openai", replies=respond, metadata=window) as (coding, _):
         result = run_agent("Audit this large project slice by slice", tmp_path / "runs", project=root,
-                           coding=coding, use_mcp=False, audit_only=True, max_steps=10, on_progress=progress,
-                           config=local_inference(local.base_url))
+                           coordinator=coding, use_mcp=False, audit_only=True, max_steps=10, on_progress=progress,
+                           config=local_inference(local))
     assert result["status"] == "complete", result
     run = Path(result["report"]).parent
     report = json.loads((run / "report.json").read_text())

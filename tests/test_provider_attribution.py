@@ -23,7 +23,7 @@ def test_openrouter_attribution_reaches_discovery_and_generation(monkeypatch, pr
 
     client = httpx.Client
     monkeypatch.setattr('argo.providers.httpx.Client', lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs))
-    profile = CodingProfile(protocol=protocol, base_url=base_url, model='fixture-model')
+    profile = CodingProfile(name='Fixture', protocol=protocol, base_url=base_url, model='fixture-model')
     assert exchange(profile, 'models', key='synthetic-fixture-key') == ['fixture-model']
     assert exchange(profile, 'generate', [{'role': 'user', 'content': 'Return JSON'}], SCHEMA, key='synthetic-fixture-key') == {'ok': True}
     assert len(calls) == 2
@@ -54,7 +54,7 @@ def test_other_origins_do_not_receive_openrouter_attribution(monkeypatch, base_u
 
     client = httpx.Client
     monkeypatch.setattr('argo.providers.httpx.Client', lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs))
-    assert exchange(CodingProfile(protocol='openai', base_url=base_url), 'models') == []
+    assert exchange(CodingProfile(name='Fixture', protocol='openai', base_url=base_url, model='fixture-model'), 'models') == []
     assert len(calls) == 1
     assert not {'http-referer', 'x-openrouter-title', 'x-openrouter-categories'} & set(calls[0].headers)
 
@@ -72,6 +72,6 @@ def test_json_routing_requires_parameter_support_only_on_openrouter(monkeypatch,
         return httpx.Response(200, json={'choices': [{'message': {'content': '{"ok":true}'}, 'finish_reason': 'stop'}]})
     client = httpx.Client
     monkeypatch.setattr('argo.providers.httpx.Client', lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs))
-    profile = CodingProfile(protocol='openai', base_url=base_url, output_mode=mode)
+    profile = CodingProfile(name='Fixture', protocol='openai', base_url=base_url, model='fixture-model', output_mode=mode)
     assert exchange(profile, 'generate', [], SCHEMA) == {'ok': True}
     assert calls[0].get('provider') == ({'require_parameters': True} if expected else None)

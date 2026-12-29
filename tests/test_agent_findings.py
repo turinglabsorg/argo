@@ -9,7 +9,6 @@ from textual.widgets import DataTable, TextArea
 
 from argo.agent import run_agent
 from argo.agent_findings import load_agent_findings, tool_findings
-from argo.agent_models import QWEN, REVIEWER, SPECIALISTS
 from argo.context_budget import ModelLimits
 from argo.evidence import EvidenceStore, read_evidence, read_state, verify
 from argo.finding_validation import check_review_backlog
@@ -67,7 +66,7 @@ def test_record_findings_over_http_persists_reports_and_live_progress(tmp_path, 
         return {'action': 'finish', 'parameters': {'summary': 'Review finished'}}
     progress = []
     with endpoint('openai', replies=respond) as (profile, _):
-        result = run_agent('Review source without edits', tmp_path, seed={'app.py': 'value = 1'}, coding=profile, use_mcp=False, max_steps=3, on_progress=progress.append)
+        result = run_agent('Review source without edits', tmp_path, seed={'app.py': 'value = 1'}, coordinator=profile, use_mcp=False, max_steps=3, on_progress=progress.append)
     path = Path(result['report']).parent
     report = json.loads((path / 'report.json').read_text())
     expected = 0 if invalid else 1
@@ -80,7 +79,7 @@ def test_record_findings_over_http_persists_reports_and_live_progress(tmp_path, 
 
 
 @pytest.mark.live
-@pytest.mark.parametrize('model', ['qwen', 'unconfigured'])
+@pytest.mark.parametrize('model', ['deep', 'unconfigured'])
 def test_third_reviewer_routes_over_http_and_persists_suspected_findings(tmp_path, monkeypatch, model):
     calls = []
 
@@ -90,16 +89,15 @@ def test_third_reviewer_routes_over_http_and_persists_suspected_findings(tmp_pat
 
     actions = [{'action': 'security.review', 'parameters': {'model': model, 'paths': ['app.py']}}, {'action': 'finish', 'parameters': {'summary': 'Review complete'}}]
     with endpoint('ollama', replies=local_reply) as (local, _), endpoint('openai', replies=actions) as (coding, _):
-        monkeypatch.setattr('argo.inference.ENDPOINT', local.base_url)
-        result = run_agent('Review using Qwen, without edits', tmp_path, seed={'app.py': 'value = 1'}, coding=coding, use_mcp=False, max_steps=2, config=local_inference(local.base_url))
+        result = run_agent('Review using the configured specialist, without edits', tmp_path, seed={'app.py': 'value = 1'}, coordinator=coding, use_mcp=False, max_steps=2, config=local_inference(local))
     path = Path(result['report']).parent
     report = json.loads((path / 'report.json').read_text())
-    assert QWEN in report['models']['security']
-    if model == 'qwen':
-        assert len(calls) == 1 and calls[0]['model'] == QWEN
+    assert local.model in report['models']['specialists'].values()
+    if model == 'deep':
+        assert len(calls) == 1 and calls[0]['model'] == local.model
         assert len(report['findings']) == 1
         assert report['findings'][0]['status'] == 'suspected'
-        assert report['tools'][0]['model'] == QWEN
+        assert report['tools'][0]['model'] == local.model
     else:
         assert calls == [] and report['findings'] == []
     assert verify(path)['status'] == 'verified'
@@ -112,7 +110,7 @@ def test_parallel_review_saves_independent_evidence_and_coverage_gaps(tmp_path, 
 
     def chunks(body):
         barrier.wait()
-        if failed and body['model'] == REVIEWER:
+        if failed and body['model'] == 'vuln-model':
             yield {'error': 'Private internal failure'}
             return
         result = {'summary': 'Review complete', 'suspected_findings': [{'path': 'app.py', 'issue': 'Observation from ' + body['model'], 'remediation': 'Verify ownership'}]}
@@ -120,12 +118,12 @@ def test_parallel_review_saves_independent_evidence_and_coverage_gaps(tmp_path, 
 
     actions = [{'action': 'security.review_all', 'parameters': {'paths': ['app.py']}}, {'action': 'finish', 'parameters': {'summary': 'Compared reviewer responses'}}]
     with endpoint('ollama', chunks=chunks) as (local, _), endpoint('openai', replies=actions) as (coding, _):
-        monkeypatch.setattr('argo.inference.ENDPOINT', local.base_url)
-        result = run_agent('Review with all three models concurrently', tmp_path, seed={'app.py': 'value = 1'}, coding=coding, use_mcp=False, max_steps=2, config=local_inference(local.base_url))
+        specialists = {role: local.model_copy(update={'model': name}) for role, name in [('analyst', 'analyst-model'), ('vuln', 'vuln-model'), ('deep', 'deep-model')]}
+        result = run_agent('Review with all configured models concurrently', tmp_path, seed={'app.py': 'value = 1'}, coordinator=coding, use_mcp=False, max_steps=2, config=local_inference(local, specialists))
     path = Path(result['report']).parent
     report = json.loads((path / 'report.json').read_text())
     individual = [r for r in report['tools'] if r['tool'] == 'security.review']
-    assert {r['model'] for r in individual} == set(SPECIALISTS.values())
+    assert {r['model'] for r in individual} == {'analyst-model', 'vuln-model', 'deep-model'}
     assert len(report['findings']) == (2 if failed else 3)
     assert len(report['coverage_gaps']) == (2 if failed else 1)
     assert report['status'] == 'incomplete'
@@ -144,15 +142,14 @@ async def test_failed_single_review_is_recorded_and_restored(tmp_path, monkeypat
         calls.append(body)
         yield {'error': 'Private internal failure'}
 
-    actions = [{'action': 'security.review', 'parameters': {'model': 'qwen', 'paths': ['app.py']}}, {'action': 'finish', 'parameters': {'summary': 'Specialist unavailable'}}]
+    actions = [{'action': 'security.review', 'parameters': {'model': 'deep', 'paths': ['app.py']}}, {'action': 'finish', 'parameters': {'summary': 'Specialist unavailable'}}]
     with endpoint('ollama', chunks=chunks) as (local, _), endpoint('openai', replies=actions) as (coding, _):
-        monkeypatch.setattr('argo.inference.ENDPOINT', local.base_url)
-        result = await asyncio.to_thread(run_agent, 'Review source without edits', tmp_path / 'runs', seed={'app.py': 'value = 1'}, coding=coding, use_mcp=False, max_steps=2, config=local_inference(local.base_url))
-    assert len(calls) == 1 and calls[0]['model'] == QWEN
+        result = await asyncio.to_thread(run_agent, 'Review source without edits', tmp_path / 'runs', seed={'app.py': 'value = 1'}, coordinator=coding, use_mcp=False, max_steps=2, config=local_inference(local))
+    assert len(calls) == 1 and calls[0]['model'] == local.model
     path = Path(result['report']).parent
     report = json.loads((path / 'report.json').read_text())
     event = report['tools'][0]
-    assert event['tool'] == 'security.review' and event['model'] == QWEN
+    assert event['tool'] == 'security.review' and event['model'] == local.model
     assert event['status'] == 'failed'
     saved = read_evidence(path, event['evidence_id'])['data']['result']
     assert saved['error'] and 'Private internal failure' not in str(saved)
@@ -162,15 +159,16 @@ async def test_failed_single_review_is_recorded_and_restored(tmp_path, monkeypat
     app = ArgoApp(tmp_path / 'runs', project=None, settings_path=tmp_path / 'models.json')
     async with app.run_test(size=(80, 24)):
         app.resume(path.name)
-        assert app.model_activity[QWEN]['state'] == 'Error'
-        assert app.model_activity[QWEN]['text'] == saved['error']
+        assert app.model_activity[local.model]['state'] == 'Error'
+        assert app.model_activity[local.model]['text'] == saved['error']
     assert verify(path)['status'] == 'verified'
 
 
 @pytest.mark.asyncio
 async def test_legacy_specialist_gap_restores_error_without_changing_report(tmp_path, monkeypatch):
     path, report, _ = legacy_run(tmp_path / 'runs')
-    report['coverage_gaps'] = [QWEN + ': Local review exceeded its deadline.']
+    report['models'] = {'specialists': {'deep': 'legacy-model'}}
+    report['coverage_gaps'] = ['legacy-model: Review exceeded its deadline.']
     original = json.dumps(report)
     (path / 'report.json').write_text(original)
     monkeypatch.setattr('argo.tui.doctor', lambda: {'ollama': {'local_models': []}})
@@ -178,8 +176,8 @@ async def test_legacy_specialist_gap_restores_error_without_changing_report(tmp_
     app = ArgoApp(tmp_path / 'runs', project=None, settings_path=tmp_path / 'models.json')
     async with app.run_test(size=(80, 24)):
         app.resume(path.name)
-        assert app.model_activity[QWEN]['state'] == 'Error'
-        assert 'exceeded its deadline' in app.model_activity[QWEN]['text']
+        assert app.model_activity['legacy-model']['state'] == 'Error'
+        assert 'exceeded its deadline' in app.model_activity['legacy-model']['text']
     assert (path / 'report.json').read_text() == original
 
 
@@ -225,17 +223,16 @@ def test_second_review_is_rejected_until_the_first_batch_is_resolved(tmp_path, m
         yield {'message': {'content': json.dumps(result)}, 'done': True}
 
     actions = [
-        {'action': 'security.review', 'parameters': {'model': 'qwen', 'paths': ['app.py']}},
-        {'action': 'security.review', 'parameters': {'model': 'foundation', 'paths': ['app.py']}},
-        {'action': 'security.review', 'parameters': {'model': 'vulnllm', 'paths': ['next.py']}},
+        {'action': 'security.review', 'parameters': {'model': 'deep', 'paths': ['app.py']}},
+        {'action': 'security.review', 'parameters': {'model': 'analyst', 'paths': ['app.py']}},
+        {'action': 'security.review', 'parameters': {'model': 'vuln', 'paths': ['next.py']}},
         {'action': 'finish', 'parameters': {'summary': 'Stopped at the review gate'}},
     ]
     with endpoint('ollama', chunks=chunks) as (local, _), endpoint('openai', replies=actions) as (coding, _):
-        monkeypatch.setattr('argo.inference.ENDPOINT', local.base_url)
-        result = run_agent('Review app.py', tmp_path, seed={'app.py': 'value = 1', 'next.py': 'value = 2'}, coding=coding, use_mcp=False, max_steps=4, config=local_inference(local.base_url))
+        result = run_agent('Review app.py', tmp_path, seed={'app.py': 'value = 1', 'next.py': 'value = 2'}, coordinator=coding, use_mcp=False, max_steps=4, config=local_inference(local))
     path = Path(result['report']).parent
     report = json.loads((path / 'report.json').read_text())
-    assert [row['model'] for row in report['tools']] == [QWEN, SPECIALISTS['foundation']]
+    assert [row['model'] for row in report['tools']] == [local.model, local.model]
     errors = [read_evidence(path, identity)['data']['error'] for identity in report['action_errors']]
     assert 'next.py' in errors[0] and 'findings.defer' in errors[0]
     assert 'Verify every finding before finishing' in errors[1]
