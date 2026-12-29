@@ -13,6 +13,7 @@ from argo.config import ConfigError, apply, resolve
 from argo.contracts import Actions, Engagement, Scope
 from argo.controller import run
 from argo.evidence import read_state, redact, verify
+from argo.formal_report import generate as generate_formal_report
 from argo.mcp import MCPClient, default_profile, load_profile
 from argo.providers import SETTINGS, load_settings, save_local_endpoint, save_reviewer
 from argo.scope import ScopeError, authorize, digest, load, normalize, save
@@ -96,8 +97,15 @@ def main():
             action="store_true",
             help="Run digest-pinned Semgrep and Gitleaks with Docker network disabled",
         )
-    for name in ("status", "stop", "report", "verify"):
+    for name in ("status", "stop", "verify"):
         commands.add_parser(name).add_argument("run_id")
+    report_parser = commands.add_parser(
+        "report", help="Show a run's report paths, or generate a formal report with --format"
+    )
+    report_parser.add_argument("run_ids", nargs="+")
+    report_parser.add_argument("--format", choices=["md", "pdf", "both"], help="Generate a formal report from the supplied run(s), in chronological order")
+    report_parser.add_argument("--output-dir", type=Path, help="Where to write formal-report.md/.pdf (default: last run's directory)")
+    report_parser.add_argument("--title", help="Formal report title")
     args = parser.parse_args()
     try:
         if args.command == "tui" or (args.command is None and sys.stdin.isatty()):
@@ -196,6 +204,17 @@ def main():
             else:
                 previous = run_path(args.state_dir, args.previous) if args.command == "retest" else None
                 output = run(load(args.file), args.state_dir, args.cache, models, args.scanners, previous)
+        elif args.command == "report":
+            paths = [run_path(args.state_dir, run_id) for run_id in args.run_ids]
+            if args.format:
+                formats = ("md", "pdf") if args.format == "both" else (args.format,)
+                output = generate_formal_report(
+                    paths, args.output_dir or paths[-1], formats=formats, title=args.title
+                )
+                output = {"run_ids": args.run_ids, **output}
+            else:
+                path = paths[0]
+                output = {"report": str(path / "report.md"), "json": str(path / "report.json")}
         else:
             path = run_path(args.state_dir, args.run_id)
             if args.command == "status":
@@ -206,8 +225,6 @@ def main():
                 descriptor = os.open(path / "cancel", os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
                 os.close(descriptor)
                 output = {"run_id": args.run_id, "status": "cancellation_requested"}
-            else:
-                output = {"report": str(path / "report.md"), "json": str(path / "report.json")}
         print(json.dumps(output, indent=2))
         return 1 if output.get("status") in {"failed", "cancelled", "incomplete"} else 0
     except Exception as exc:
