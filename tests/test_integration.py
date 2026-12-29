@@ -15,7 +15,6 @@ from argo.cli import demo
 from argo.contracts import Actions, Engagement, Intelligence, Scope
 from argo.controller import run
 from argo.evidence import EvidenceStore, read_state, redact, verify
-from argo.inference import analyze
 from argo.intelligence import IntelligenceClient
 from argo.lab import create_fixture, lab_server
 from argo.network import HTTPBroker
@@ -282,10 +281,10 @@ def test_stale_cache_is_not_current(tmp_path):
     assert client.package(package)["status"] == "stale"
 
 
-def test_cloud_model_alias_never_generates(monkeypatch):
-    monkeypatch.setattr("argo.inference.local_models", lambda: [])
-    with pytest.raises(ValueError, match="cloud"):
-        analyze("evil:cloud", [], 1)
+def test_argo_ships_no_bundled_models_or_installer():
+    root = Path(__file__).resolve().parents[1]
+    assert not (root / "scripts" / "install_models.py").exists()
+    assert not (root / "config" / "models.lock.json").exists()
 
 
 def test_full_demo_confirms_only_vulnerable_control(tmp_path):

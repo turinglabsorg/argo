@@ -5,15 +5,14 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from argo.config import profile_policy, resolve
 from argo.contracts import Actions, Engagement, Scope, utc_now
 from argo.controller import run
-from argo.inference import endpoint, local_models, loopback_endpoint
 from argo.lab import create_fixture, lab_server
 from argo.scope import authorize, normalize
 from argo.workspace import worker_image
 
 DEFAULT_STATE = Path.home() / ".argo" / "runs"
-CYBER_MODELS = ["argo-foundation-sec:8b", "argo-vulnllm:7b"]
 
 
 def run_path(root, identity):
@@ -27,20 +26,22 @@ def run_path(root, identity):
 
 def doctor():
     result = {
-        "executables": {name: shutil.which(name) for name in ("python3", "docker", "ollama")},
-        "ollama": {"status": "unavailable", "endpoint": endpoint()},
+        "executables": {name: shutil.which(name) for name in ("python3", "docker")},
+        "configuration": {"status": "incomplete"},
         "docker": {"status": "unavailable"},
         "worker": {"status": "not installed"},
     }
     try:
-        result["ollama"] = {
-            "status": "ready",
-            "endpoint": endpoint(),
-            "scope": "loopback" if loopback_endpoint() else "remote_host",
-            "local_models": [{"name": m["name"], "digest": m["digest"]} for m in local_models()],
+        resolved = resolve()
+        result["configuration"] = {
+            "status": "ready" if resolved.coordinator else "incomplete",
+            "coordinator": profile_policy(resolved.coordinator),
+            "coder": profile_policy(resolved.coder),
+            "reviewer": profile_policy(resolved.reviewer),
+            "specialists": {role: profile_policy(profile) for role, profile in resolved.specialists.items()},
         }
-    except Exception:
-        pass
+    except Exception as exc:
+        result["configuration"] = {"status": "error", "error": str(exc)}
     try:
         response = subprocess.run(
             ["docker", "info", "--format", "{{.ServerVersion}}"], capture_output=True, timeout=5
@@ -58,7 +59,7 @@ def doctor():
     return result
 
 
-def demo(state, models, scanners, **options):
+def demo(state, profiles, scanners, **options):
     with (
         tempfile.TemporaryDirectory(prefix="argo-lab-") as temporary,
         lab_server() as vulnerable,
@@ -96,7 +97,7 @@ def demo(state, models, scanners, **options):
             actions=Actions(local_audit=True, web_observe=True, web_validate=True),
         )
         engagement = authorize(normalize(engagement), "local-operator", "Argo demo explicitly requested")
-        result = run(engagement, state, cache, models, scanners, **options)
+        result = run(engagement, state, cache, profiles, scanners, **options)
         report = json.loads(Path(result["report"]).with_suffix(".json").read_text())
         confirmed = [item for item in report["findings"] if item["status"] == "confirmed"]
         if result["status"] == "complete" and (len(confirmed) != 1 or confirmed[0]["asset"] != vulnerable):

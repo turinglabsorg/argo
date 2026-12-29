@@ -9,12 +9,18 @@ from test_providers import endpoint, local_inference
 
 from argo.agent import run_agent
 from argo.agent_findings import load_agent_findings, merge_findings
-from argo.agent_models import QWEN
 from argo.controller import Cancelled
 from argo.evidence import EvidenceStore, read_evidence, verify
-from argo.finding_review import apply_review, check_review_edit, ensure_review, missing_reviews
+from argo.finding_review import (
+    apply_review,
+    check_review_edit,
+    ensure_review,
+    missing_reviews,
+    select_reviewer,
+)
 from argo.finding_validation import apply_result, hashes
 from argo.model_activity import review_text
+from argo.providers import CodingProfile
 
 ASSESSMENT = {"decision": "agree", "summary": "The scoped runtime evidence supports the verdict", "test_assessment": "Actual ownership checks and distinct controls", "remaining_concerns": []}
 
@@ -67,7 +73,7 @@ def review_case(tmp_path):
 def test_bound_review_reuse_and_stale_source_denial(review_case, monkeypatch):
     snapshot, store, records, updates, run = review_case
     with endpoint("ollama", replies=lambda _: ASSESSMENT) as (local, requests):
-        monkeypatch.setattr("argo.inference.ENDPOINT", local.base_url)
+        select_reviewer(local)
         identity = run()
         assert run() == identity
         assert len([r for r in requests if r["path"] == "/api/chat"]) == 1
@@ -92,7 +98,7 @@ def test_large_manifest_review_uses_advertised_context_without_omission(review_c
         "general.architecture": "qwen35", "qwen35.context_length": capacity,
     }}
     with endpoint("ollama", replies=lambda _: ASSESSMENT, metadata=metadata) as (local, requests):
-        monkeypatch.setattr("argo.inference.ENDPOINT", local.base_url)
+        select_reviewer(local)
         if accepted:
             run()
         else:
@@ -104,19 +110,19 @@ def test_large_manifest_review_uses_advertised_context_without_omission(review_c
     if accepted:
         assert saved["status"] == "complete"
         assert len(chats) == 1
-        assert 32768 < chats[0]["options"]["num_ctx"] < capacity
+        assert chats[0]["options"]["num_ctx"] == capacity
         assert unpack_review(chats[0]["messages"][-1]["content"])["manifests"]["yarn.lock"] == lockfile
     else:
         assert not chats
         assert saved["status"] == "failed"
-        assert "advertised context" in saved["error"]
+        assert "Model context is full" in saved["error"]
 
 
 @pytest.mark.parametrize("change", ["test_id", "claim", "source"])
 def test_review_binding_never_reuses_a_different_snapshot(review_case, monkeypatch, change):
     snapshot, _, records, _, run = review_case
     with endpoint("ollama", replies=lambda _: ASSESSMENT) as (local, _):
-        monkeypatch.setattr("argo.inference.ENDPOINT", local.base_url)
+        select_reviewer(local)
         first = run()
         if change == "test_id":
             snapshot.args["test_evidence_id"] = "c" * 64
@@ -145,16 +151,17 @@ def test_failed_reviews_are_durable_and_cannot_approve(review_case, monkeypatch,
         snapshot.files["access.py"] *= 10000
         snapshot.result["source_hashes"] = hashes(snapshot.files)
         apply_result(snapshot.item, "findings.test", snapshot.result, "b" * 64)
+    monkeypatch.setattr("argo.providers.retry_wait", lambda seconds, check: check())
     with endpoint("ollama", replies=reply, status=401 if failure == "http" else 200, chunks=chunks) as (local, requests):
-        monkeypatch.setattr("argo.inference.ENDPOINT", local.base_url)
+        select_reviewer(local)
         with pytest.raises(ValueError, match="did not approve"):
             run()
     result = read_evidence(store.path, records[0])["data"]["result"]
     assert result["status"] == "failed"
     assert result["decision"] == "insufficient_context"
     assert snapshot.item["verification"]["state"] != "reproduced"
-    # Qwen uses a single output budget, so truncation is terminal on the first attempt.
-    assert len([r for r in requests if r["path"] == "/api/chat"]) == (0 if failure in {"http", "context"} else 1)
+    expected = 0 if failure == "context" else (6 if failure == "incomplete" else 1)
+    assert len([r for r in requests if r["path"] == "/api/chat"]) == expected
 
 
 @pytest.mark.parametrize("when", ["before", "during"])
@@ -168,7 +175,7 @@ def test_cancellation_does_not_authorize_a_verdict(review_case, monkeypatch, whe
         return ASSESSMENT
 
     with endpoint("ollama", replies=reply) as (local, _):
-        monkeypatch.setattr("argo.inference.ENDPOINT", local.base_url)
+        select_reviewer(local)
 
         def cancelled():
             if stop:
@@ -183,8 +190,10 @@ def test_finish_requires_both_bound_reviews_and_rejects_manual_approval():
     snapshot = Snapshot()
     item = snapshot.item
     item["verification"]["state"] = "fixed"
+    profile = CodingProfile(name="Reviewer", protocol="openai", base_url="http://127.0.0.1:1/v1", model="review-model")
+    select_reviewer(profile)
     assert missing_reviews([item]) == [item["id"]]
-    apply_review([item], {"model": QWEN, "status": "complete", **ASSESSMENT}, "d" * 64)
+    apply_review([item], {"model": "review-model", "status": "complete", **ASSESSMENT}, "d" * 64)
     assert not item["verification"]["reviews"]
     assert missing_reviews([item]) == [item["id"]]
 
@@ -225,7 +234,7 @@ def test_controller_cannot_skip_or_defer_its_way_past_review(tmp_path, monkeypat
         return action("findings.test", {"finding_id": current["id"], "source_paths": ["access.py"], "tests": paths, "hypothesis": "Cross-owner access", "expected_secure_behavior": "Reject a different owner"})
 
     def defer():
-        return action("findings.defer", {"finding_id": current["id"], "reason": "Qwen review did not approve", "required_prerequisite": "Resolve the recorded reviewer objection", "evidence_ids": [current["verification"]["reviews"][-1]["evidence_id"]]})
+        return action("findings.defer", {"finding_id": current["id"], "reason": "Reviewer review did not approve", "required_prerequisite": "Resolve the recorded reviewer objection", "evidence_ids": [current["verification"]["reviews"][-1]["evidence_id"]]})
 
     def edit():
         return action("code.edit", {"paths": ["access.py"], "instruction": "Enforce ownership"})
@@ -257,8 +266,7 @@ def test_controller_cannot_skip_or_defer_its_way_past_review(tmp_path, monkeypat
         return {"malformed": True} if decision == "failed" else {**ASSESSMENT, "decision": decision, "summary": "Additional behavioral evidence needed", "remaining_concerns": ["Exercise the relevant dependency"]}
 
     with endpoint("ollama", replies=reviewer) as (local, _), endpoint("openai", replies=coordinator, metadata={"context_length": 131072}) as (coding, _):
-        monkeypatch.setattr("argo.inference.ENDPOINT", local.base_url)
-        result = run_agent("Assess and repair the owned fixture only after review", tmp_path / "runs", seed={**source, **tests}, coding=coding, use_mcp=False, on_progress=progress, max_steps=16, config=local_inference(local.base_url))
+        result = run_agent("Assess and repair the owned fixture only after review", tmp_path / "runs", seed={**source, **tests}, coordinator=coding, use_mcp=False, on_progress=progress, max_steps=16, config=local_inference(local))
     root = Path(result["report"]).parent
     report = json.loads((root / "report.json").read_text())
     assert result["status"] == "incomplete", report["summary"]

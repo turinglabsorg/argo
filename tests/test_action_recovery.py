@@ -72,8 +72,7 @@ def test_verdict_recovery_uses_current_evidence_and_prioritizes_inflight_finding
 
     assessment = {'decision': 'agree', 'summary': 'The owned scenario supports the proposed verdict', 'test_assessment': 'Real imported implementation with both controls', 'remaining_concerns': []}
     with endpoint('ollama', replies=lambda _: assessment) as (local, requests), endpoint('openai', replies=reply) as (coding, _):
-        monkeypatch.setattr('argo.inference.ENDPOINT', local.base_url)
-        result = run_agent('Assess the supplied owned scenarios', tmp_path, seed={**source, **tests, 'tests/support.txt': 'Original test support\n'}, coding=coding, use_mcp=False, max_steps=12, config=local_inference(local.base_url))
+        result = run_agent('Assess the supplied owned scenarios', tmp_path, seed={**source, **tests, 'tests/support.txt': 'Original test support\n'}, coordinator=coding, use_mcp=False, max_steps=12, config=local_inference(local))
     assert result['status'] == 'incomplete', result
     root = Path(result['report']).parent
     report = json.loads((root / 'report.json').read_text())
@@ -112,7 +111,7 @@ def test_five_rejected_actions_stop_with_evidence_instead_of_spinning(tmp_path, 
 
     source, _, _ = fixture('node')
     with endpoint('openai', replies=reply) as (coding, _):
-        result = run_agent('Assess the owned access implementation', tmp_path, seed=source, coding=coding, use_mcp=False, max_steps=20)
+        result = run_agent('Assess the owned access implementation', tmp_path, seed=source, coordinator=coding, use_mcp=False, max_steps=20)
     assert calls == 7
     assert result['status'] == 'incomplete' and '5 consecutive rejected actions' in result['summary']
     root = Path(result['report']).parent
@@ -139,7 +138,7 @@ def test_successful_tool_resets_action_error_streak(tmp_path):
         return {'action': 'finish', 'parameters': {'summary': 'Completed read-only fixture'}}
 
     with endpoint('openai', replies=reply) as (coding, _):
-        result = run_agent('List the owned fixture', tmp_path, seed={'note.txt': 'Owned fixture\n'}, coding=coding, use_mcp=False, max_steps=10)
+        result = run_agent('List the owned fixture', tmp_path, seed={'note.txt': 'Owned fixture\n'}, coordinator=coding, use_mcp=False, max_steps=10)
     assert calls == 7 and result['status'] == 'complete'
     root = Path(result['report']).parent
     report = json.loads((root / 'report.json').read_text())
@@ -181,7 +180,7 @@ def test_invalid_reference_and_response_recover_without_replaying_edits(tmp_path
         return {'action': 'finish', 'parameters': {'summary': 'Created and ran the real project reference test'}}
 
     with endpoint(protocol, replies=reply, metadata={'context_length': 131072}) as (coding, _):
-        result = run_agent('Add a project reference test', tmp_path, seed={'package.json': '{"name":"owned-fixture"}'}, coding=coding, use_mcp=False, max_steps=10)
+        result = run_agent('Add a project reference test', tmp_path, seed={'package.json': '{"name":"owned-fixture"}'}, coordinator=coding, use_mcp=False, max_steps=10)
     assert result['status'] == 'complete', result
     assert coding_calls == 1
     root = Path(result['report']).parent
@@ -218,7 +217,7 @@ def test_the_controller_tells_the_agent_when_it_keeps_rereading_one_file(tmp_pat
 
     with endpoint("openai", replies=reply, metadata={"context_length": 131072}) as (coding, _):
         result = run_agent("Review the fixture", tmp_path, seed={"app.py": "value = 1\n"},
-                           coding=coding, use_mcp=False, max_steps=6)
+                           coordinator=coding, use_mcp=False, max_steps=6)
     assert result["status"] == "complete", result
     assert seen[:3] == [None, None, None]
     assert seen[3]["paths"] == {"app.py": 3}

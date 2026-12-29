@@ -1,6 +1,6 @@
 # Architecture
 
-Status: implemented isolated code agent plus a broader target architecture. The current capability boundary is documented in README.md and [isolated-agent.md](isolated-agent.md). Textual and CLI now run a schema-validated model/tool loop, a selectable local/remote coder, a read/write project mount, offline Python/Node execution, pytest, Bandit, native project-matched CVE intelligence, three local reviewers and restricted external MCP. Native scoped HTTP checks and the deterministic engagement audit remain available separately. Network-enabled third-party scanners and the external CVE MCP sidecar remain deferred.
+Status: implemented isolated code agent plus a broader target architecture. The current capability boundary is documented in README.md and [isolated-agent.md](isolated-agent.md). Textual and CLI now run a schema-validated model/tool loop, a selectable coordinator, coder and reviewer endpoint, a read/write project mount, offline Python/Node execution, pytest, Bandit, native project-matched CVE intelligence, named specialist reviewers and restricted external MCP. Native scoped HTTP checks and the deterministic engagement audit remain available separately. Network-enabled third-party scanners and the external CVE MCP sidecar remain deferred.
 
 The sections below describe the broader engagement architecture. Its network gateways, full finding-confirmation loop and scanner inventory must not be confused with the implemented offline code agent. The exact shipped boundary, tool names, resource limits, artifact format and continuation behavior are specified in [isolated-agent.md](isolated-agent.md).
 
@@ -16,7 +16,7 @@ The useful output is a verified finding: affected asset, evidence, prerequisites
 flowchart TD
     U[Operator and engagement file] --> C[Native Python controller]
     C --> S[Scope and action validator]
-    C <--> M[Native Ollama: analysis only]
+    C <--> M[Configured inference endpoints: coordinator, coder, reviewer, specialists]
     S --> X[Execution supervisor]
     X --> W[Disposable scanner workers]
     W --> B[Scoped HTTP broker or network gateway]
@@ -115,7 +115,7 @@ Foundation-Sec-8B-Reasoning is the default analyst and VulnLLM-R-7B is the sourc
 
 The isolated agent controller requires Qwen's finding assessment before accepting a conclusive runtime verdict and its before/after fix assessment before accepting `fixed`. Deterministic runtime checks and immutable reproduction tests remain required. Validated review conclusions return to the coordinator; source snapshots and transient reasoning are not replayed as coordinator observations. Missing or dissenting reviews cannot be replaced by a manual source-review call. Reports preserve both phases and their exact test/context bindings.
 
-Do not assume Hugging Face weights are directly runnable in Ollama. Pin source revisions, file hashes, quantization, templates, license references, context settings, and conversion provenance. The selected artifacts are in `config/models.lock.json`; actual smoke results are in `docs/validation.md`. Legacy audit proposals still use schema-constrained chat with thinking disabled, and advisory chat retains its separate transport. Agent source reviews discover Ollama thinking capabilities and stream API-exposed reasoning to the TUI when emitted. Reasoning is transient and separate from validated final answers. Structured findings are persisted in reports and recovered from verified older tool evidence. These smoke tests do not establish benchmark accuracy or reliable instruction following for every prompt.
+Do not assume Hugging Face weights are directly runnable in Ollama. Pin source revisions, file hashes, quantization, templates, license references, context settings, and conversion provenance. Argo ships no such artifact: every role runs on an operator-configured endpoint, and smoke results are in `docs/validation.md`. Legacy audit proposals still use schema-constrained chat with thinking disabled, and advisory chat retains its separate transport. Agent source reviews discover Ollama thinking capabilities and stream API-exposed reasoning to the TUI when emitted. Reasoning is transient and separate from validated final answers. Structured findings are persisted in reports and recovered from verified older tool evidence. These smoke tests do not establish benchmark accuracy or reliable instruction following for every prompt.
 
 Retrieved code, HTML, scanner output, and MCP responses are untrusted data. Keep instructions and evidence separate, limit response sizes, remove executable formatting from reports, and validate every proposed action independently. A second model or prompt-injection classifier may add a signal but never grants permissions.
 

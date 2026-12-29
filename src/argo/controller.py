@@ -7,7 +7,7 @@ from urllib.parse import quote
 
 from argo.contracts import Engagement, utc_now
 from argo.evidence import EvidenceStore, clean
-from argo.inference import analyze, local_models
+from argo.inference import analyze
 from argo.intelligence import IntelligenceClient
 from argo.model_activity import analysis_text
 from argo.network import HTTPBroker
@@ -26,7 +26,7 @@ def run(
     engagement: Engagement,
     state_root: Path,
     cache: Path | None = None,
-    models: list[str] | None = None,
+    profiles: list | None = None,
     scanners=False,
     retest: Path | None = None,
     on_progress=None,
@@ -34,12 +34,6 @@ def run(
 ) -> dict:
     engagement = normalize(engagement)
     check_authorization(engagement)
-    if models:
-        installed = {model["name"] for model in local_models()}
-        if set(models) - installed:
-            raise RuntimeError(
-                "Selected cyber models are not installed locally; run scripts/install_models.py or explicitly use --no-model"
-            )
     store = EvidenceStore(state_root, engagement.id, digest(engagement), engagement.limits.max_evidence_mib)
     deadline = time.monotonic() + 1800
     results, packages, gaps, analyses = [], [], [], []
@@ -249,41 +243,30 @@ def run(
             else:
                 grouped[key] = item
         results = list(grouped.values())
-        if models and results:
-            for model in models:
+        if profiles and results:
+            for profile in profiles:
                 check()
-                progress("analysis", model=model, findings=len(results))
-                candidates = (
-                    [
-                        f
-                        for f in results
-                        if f.asset.startswith("repo-") and f.cwe in {"CWE-89", "CWE-78", "CWE-95", "CWE-79"}
-                    ]
-                    if "vulnllm" in model
-                    else results
-                )
-                if not candidates:
-                    continue
+                progress("analysis", model=profile.model, findings=len(results))
                 try:
                     analysis = analyze(
-                        model,
-                        candidates,
+                        profile,
+                        results,
                         min(engagement.limits.max_model_actions, 3),
                         check,
                         store.path / "evidence",
                         model_budget,
-                        on_text=lambda text: progress("analysis", model=model, text=text, provisional=True),
+                        on_text=lambda text: progress("analysis", model=profile.model, text=text, provisional=True),
                     )
                     analyses.append(analysis)
                     store.add("model_analysis", analysis)
-                    progress("analysis", model=model, text=analysis_text(json.dumps(analysis)), provisional=False)
+                    progress("analysis", model=profile.model, text=analysis_text(json.dumps(analysis)), provisional=False)
                 except Cancelled:
                     raise
                 except Exception as exc:
-                    progress("analysis", model=model, text="The local analyst is unavailable or returned an incomplete response.", error=True)
-                    gaps.append(f"Local analyst {model} unavailable or incomplete ({type(exc).__name__})")
+                    progress("analysis", model=profile.model, text="The analyst endpoint is unavailable or returned an incomplete response.", error=True)
+                    gaps.append(f"Analyst {profile.name} unavailable or incomplete ({type(exc).__name__})")
         else:
-            gaps.append("Local model analysis was not selected or there were no findings to analyze.")
+            gaps.append("Model analysis was not selected or there were no findings to analyze.")
         gaps.append(
             "No general network scanner, authenticated API workflow, Nuclei or ZAP execution is enabled in this release."
         )

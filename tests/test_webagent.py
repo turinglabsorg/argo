@@ -12,10 +12,12 @@ from argo.agent import TOOLS, run_agent, web_tool_schemas
 from argo.contracts import Actions, Engagement, Limits, Scope
 from argo.evidence import EvidenceStore, read_evidence
 from argo.network import HTTPBroker, PinnedHTTP
+from argo.providers import CodingProfile
 from argo.scope import ScopeError, authorize
 from argo.webagent import WebSession
 
 PUBLIC = "93.184.216.34"
+FIXTURE = CodingProfile(name="Fixture", protocol="openai", base_url="http://127.0.0.1:9/v1", model="fixture")
 
 
 @contextmanager
@@ -402,10 +404,10 @@ def test_agent_loop_executes_scoped_web_tools_and_reports_refusals(tmp_path, mon
             return {"action": action["tool"], "parameters": action["arguments"]}
 
         monkeypatch.setattr("argo.agent.Workspace", FakeWorkspace)
-        monkeypatch.setattr("argo.agent.ready", lambda: None)
         monkeypatch.setattr("argo.agent.structured", planner)
         result = run_agent(
-            "Inspect the owned fixture", tmp_path, engagement=config, use_mcp=False, max_steps=2
+            "Inspect the owned fixture", tmp_path, engagement=config, use_mcp=False, max_steps=2,
+            coordinator=FIXTURE,
         )
         assert result["status"] == "complete", result
         root = Path(result["report"]).parent
@@ -427,7 +429,8 @@ def test_agent_loop_executes_scoped_web_tools_and_reports_refusals(tmp_path, mon
 
         monkeypatch.setattr("argo.agent.structured", refusing)
         denied = run_agent(
-            "Inspect the owned fixture", tmp_path, engagement=config, use_mcp=False, max_steps=2
+            "Inspect the owned fixture", tmp_path, engagement=config, use_mcp=False, max_steps=2,
+            coordinator=FIXTURE,
         )
         assert denied["status"] == "complete", denied
         root = Path(denied["report"]).parent

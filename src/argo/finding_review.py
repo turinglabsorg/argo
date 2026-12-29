@@ -4,7 +4,7 @@ import json
 import httpx
 from jsonschema import ValidationError
 
-from argo.agent_models import QWEN, local_model_error, review_response
+from argo.agent_models import review_error, review_response
 from argo.context_budget import estimate_tokens
 from argo.contracts import FindingReview
 from argo.evidence import clean, read_evidence
@@ -50,11 +50,11 @@ def select_reviewer(profile):
 
 
 def reviewer_model():
-    return REVIEWER.model if REVIEWER is not None else QWEN
+    return REVIEWER.model if REVIEWER is not None else None
 
 
 def reviewer_label():
-    return "Qwen" if REVIEWER is None else REVIEWER.name
+    return REVIEWER.name if REVIEWER is not None else "reviewer"
 
 
 def approved_review(item, proposed_verdict, test_evidence_id=None):
@@ -78,7 +78,7 @@ def apply_review(findings, result, evidence_id):
     verification = item["verification"]
     verification.setdefault("reviews", []).append(entry)
     if result.get("workspace_unchanged") is False:
-        verification.update(state="stale", explanation="Workspace changed during Qwen review; rerun findings.test")
+        verification.update(state="stale", explanation="Workspace changed during reviewer assessment; rerun findings.test")
     verification["evidence_ids"] = list(dict.fromkeys([*verification["evidence_ids"], evidence_id]))
     item["evidence_ids"] = list(dict.fromkeys([*item["evidence_ids"], evidence_id]))
 
@@ -88,10 +88,10 @@ def check_review_edit(findings, paths, require_review=True):
         verification = item.get("verification") or {}
         baseline = verification.get("reproduction")
         if require_review and baseline and not approved_review(item, "reproduced", baseline["test_evidence_id"]):
-            raise ValueError("Qwen must review the original reproduction before implementation edits")
+            raise ValueError("The reviewer must assess the original reproduction before implementation edits")
         affected = {item["asset"], *verification.get("source_paths", [])}
         if state(item) == "inconclusive" and not baseline and affected.intersection(paths):
-            raise ValueError("Deferral does not authorize fixing this finding. Retest it first" + (" and obtain Qwen's finding review" if require_review else ""))
+            raise ValueError("Deferral does not authorize fixing this finding. Retest it first" + (" and obtain the reviewer's finding assessment" if require_review else ""))
 
 
 def missing_reviews(findings):
@@ -121,7 +121,7 @@ def review_context(item, arguments, test_result, files, manifests, evidence_path
         baseline = item["verification"]["reproduction"]
         original = approved_review(item, "reproduced", baseline["test_evidence_id"])
         if not original:
-            raise ValueError("The original reproduction has no approved Qwen finding review")
+            raise ValueError("The original reproduction has no approved reviewer finding assessment")
         record = read_evidence(evidence_path, original["evidence_id"])["data"]["result"]
         before = record["review_context"]
         context["before"] = {key: before[key] for key in ("finding", "proposed_verdict", "files", "manifests", "runtime", "test_evidence_id")}
@@ -159,7 +159,7 @@ def ensure_review(item, arguments, test_result, workspace, evidence_path, record
     files, scope = review_files(workspace, needed)
     manifests = workspace.call("manifests")["files"]
     if invalidate([item], files, manifests) or state(item) == "stale":
-        raise ValueError("Workspace changed before Qwen review; rerun findings.test")
+        raise ValueError("Workspace changed before reviewer assessment; rerun findings.test")
     context = review_context(item, arguments, test_result, files, manifests, evidence_path)
     fingerprint = hashlib.sha256(json.dumps(context, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     metadata = {"finding_id": item["id"], "phase": "fix" if arguments["interpretation"] == "fixed" else "finding",
@@ -168,6 +168,8 @@ def ensure_review(item, arguments, test_result, workspace, evidence_path, record
     if cached and cached["context_sha256"] == fingerprint:
         read_evidence(evidence_path, cached["evidence_id"])
         return cached["evidence_id"]
+    if REVIEWER is None:
+        raise ValueError("No reviewer role is configured. Set one with: argo models --set-role reviewer PROFILE")
     on_progress(status=reviewer_label() + " · " + metadata["phase"] + " review", text=item["title"], provisional=True)
     payload, encoding = review_payload(context)
     instructions = SYSTEM + ("\n" + SHARED_CONTEXT if encoding != "json" else "")
@@ -175,19 +177,18 @@ def ensure_review(item, arguments, test_result, workspace, evidence_path, record
     messages = [{"role": "system", "content": instructions}, {"role": "user", "content": payload}]
     try:
         result = {"model": reviewer_model(), "status": "complete", **review_response(
-            QWEN, messages, SCHEMA, check,
+            REVIEWER, messages, SCHEMA, check,
             on_text=lambda text: on_progress(text=text, provisional=True),
             on_reasoning=lambda text: on_progress(reasoning=text),
             on_status=lambda text: on_progress(status=text),
-            profile=REVIEWER,
         )}
     except (httpx.HTTPError, OSError, RuntimeError, ValueError, ValidationError) as exc:
-        message = str(exc) if type(exc) is ValueError else local_model_error(exc)
+        message = str(exc) if type(exc) is ValueError else review_error(exc)
         result = {"model": reviewer_model(), "status": "failed", "decision": "insufficient_context", "summary": message, "error": message}
     check()
     changed = invalidate([item], review_files(workspace, needed)[0], workspace.call("manifests")["files"])
     if changed or state(item) == "stale":
-        result.update(status="failed", decision="insufficient_context", summary="Workspace changed during Qwen review; rerun findings.test")
+        result.update(status="failed", decision="insufficient_context", summary="Workspace changed during reviewer assessment; rerun findings.test")
     result.update(finding_review=metadata, review_context=context, unchanged_scope=scope,
                   workspace_unchanged=not changed and state(item) != "stale",
                   review_input={"encoding": encoding, "sha256": hashlib.sha256(payload.encode()).hexdigest(), "estimated_input_tokens": estimate_tokens(messages)})
@@ -195,5 +196,5 @@ def ensure_review(item, arguments, test_result, workspace, evidence_path, record
     on_progress(text=review_text(result), provisional=False, error=result["status"] == "failed")
     if result["status"] != "complete" or result["decision"] != "agree":
         concerns = " ".join(result.get("remaining_concerns", []))
-        raise ValueError("Qwen " + metadata["phase"] + " review did not approve (evidence " + identity + "): " + result["summary"] + " " + concerns)
+        raise ValueError(reviewer_label() + " " + metadata["phase"] + " review did not approve (evidence " + identity + "): " + result["summary"] + " " + concerns)
     return identity

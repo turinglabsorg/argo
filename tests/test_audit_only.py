@@ -10,6 +10,7 @@ from test_providers import endpoint
 from argo.agent import run_agent
 from argo.cli import main
 from argo.evidence import read_evidence, verify
+from argo.providers import CodingProfile, save_profile
 from argo.tui import ArgoApp
 
 
@@ -55,9 +56,9 @@ def test_audit_only_records_findings_without_production_edits(tmp_path, protocol
             "Audit the owned fixture; do not repair it",
             tmp_path / "runs",
             seed={**source},
-            coding=coding,
+            coordinator=coding,
             use_mcp=False,
-            skip_local_reviews=True,
+            skip_reviews=True,
             audit_only=True,
             on_progress=progress,
             max_steps=12,
@@ -107,7 +108,9 @@ async def test_tui_audit_override_is_explicit_and_session_only(tmp_path, monkeyp
         app.finish()
 
     monkeypatch.setattr(ArgoApp, "agent_work", capture)
-    app = ArgoApp(tmp_path / "runs", project=None, settings_path=tmp_path / "models.json")
+    settings = tmp_path / "models.json"
+    save_profile(CodingProfile(name="Test", protocol="openai", base_url="http://127.0.0.1:1/v1", model="test-model"), settings)
+    app = ArgoApp(tmp_path / "runs", project=None, settings_path=settings)
     assert not app.audit_only
     async with app.run_test(size=size) as pilot:
         app.dispatch("/audit on")
@@ -118,4 +121,4 @@ async def test_tui_audit_override_is_explicit_and_session_only(tmp_path, monkeyp
         app.dispatch("/audit off")
         assert not app.audit_only
         await pilot.pause()
-    assert not ArgoApp(tmp_path / "runs", project=None, settings_path=tmp_path / "models.json").audit_only
+    assert not ArgoApp(tmp_path / "runs", project=None, settings_path=settings).audit_only

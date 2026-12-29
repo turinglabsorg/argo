@@ -12,7 +12,7 @@ from argo.agent import run_agent
 from argo.agent_findings import tool_findings
 from argo.contracts import MatrixCheck
 from argo.evidence import EvidenceStore, read_evidence, verify
-from argo.finding_review import apply_review
+from argo.finding_review import apply_review, select_reviewer
 from argo.webagent import WebSession
 from argo.webmatrix import run_matrix
 from argo.webrepro import (
@@ -171,7 +171,7 @@ def test_web_verdict_requires_passing_controls_and_matching_evidence(tmp_path, b
         store.close()
 
 
-def test_web_review_gate_confirms_only_after_qwen_agreement(tmp_path, broker_hush, monkeypatch):
+def test_web_review_gate_confirms_only_after_reviewer_agreement(tmp_path, broker_hush, monkeypatch):
     with lab("vulnerable") as endpoint_url:
         item = finding_from_matrix(tmp_path, endpoint_url, "vulnerable")
         engagement = matrix_engagement(endpoint_url)
@@ -200,7 +200,7 @@ def test_web_review_gate_confirms_only_after_qwen_agreement(tmp_path, broker_hus
         disagreement = {"decision": "disagree", "summary": "The probes do not bind to the claimed object",
                         "test_assessment": "Control checks a missing route", "remaining_concerns": ["Use bob's own object as control"]}
         with endpoint("ollama", replies=lambda _: disagreement) as (local, requests):
-            monkeypatch.setattr("argo.inference.ENDPOINT", local.base_url)
+            select_reviewer(local)
             with pytest.raises(ValueError, match="did not approve"):
                 ensure_web_review(item, arguments, result, store.path, record, lambda: None, lambda **event: None)
         assert item["verification"]["state"] == "tested" and item["status"] == "suspected"
@@ -211,7 +211,7 @@ def test_web_review_gate_confirms_only_after_qwen_agreement(tmp_path, broker_hus
 
         rejected = records[-1]
         with endpoint("ollama", replies=lambda _: ASSESSMENT) as (local, requests):
-            monkeypatch.setattr("argo.inference.ENDPOINT", local.base_url)
+            select_reviewer(local)
             review_identity = ensure_web_review(item, arguments, result, store.path, record, lambda: None, lambda **event: None)
         assert review_identity != rejected and records[-1] == review_identity
         assert item["verification"]["reviews"][-1]["decision"] == "agree"
@@ -271,11 +271,10 @@ def test_scripted_web_engagement_gate_and_report_separation(tmp_path, monkeypatc
 
         with endpoint("ollama", replies=lambda _: ASSESSMENT) as (local, _), endpoint("openai", replies=respond) as (coding, _):
             coding = coding.model_copy(update={"context_window": 65536})
-            monkeypatch.setattr("argo.inference.ENDPOINT", local.base_url)
             result = run_agent(
                 "Run the declared authorization matrix, verify findings and report", tmp_path / "runs",
-                engagement=engagement, coding=coding, use_mcp=False, on_progress=progress, max_steps=6,
-                config=local_inference(local.base_url),
+                engagement=engagement, coordinator=coding, use_mcp=False, on_progress=progress, max_steps=6,
+                config=local_inference(local),
             )
     assert result["status"] == "complete", result
     path = Path(result["report"]).parent

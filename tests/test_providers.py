@@ -20,9 +20,16 @@ from argo.workspace import Workspace
 
 SCHEMA = {"type": "object", "properties": {"ok": {"const": True}}, "required": ["ok"], "additionalProperties": False}
 
-def local_inference(base_url):
-    """run_agent resolves its own configuration, so a fake local endpoint must arrive as configuration."""
-    return Resolved(coding=None, reviewers={}, local_endpoint=base_url)
+TEST_PROFILE = CodingProfile(name="Test endpoint", protocol="openai", base_url="http://127.0.0.1:9/v1", model="test-model")
+
+
+def local_inference(profile, specialists=None):
+    """run_agent resolves its own configuration, so a fake endpoint must arrive as configuration."""
+    if profile is None:
+        profile = TEST_PROFILE
+    if specialists is None:
+        specialists = {"analyst": profile, "vuln": profile, "deep": profile}
+    return Resolved(coordinator=None, coder=None, reviewer=profile, specialists=dict(specialists))
 
 
 
@@ -156,7 +163,7 @@ def test_profiles_url_modes_persistence_and_errors(tmp_path):
         with pytest.raises(RuntimeError, match="HTTP 401"):
             generate(profile, [{"role": "user", "content": "JSON"}], SCHEMA)
     with pytest.raises(ValueError):
-        CodingProfile(base_url="https://user:password@example.com/v1")
+        CodingProfile(name="Fixture", base_url="https://user:password@example.com/v1", model="m")
 
 
 def test_hush_execution_uses_reference_and_fixed_child(monkeypatch, tmp_path):
@@ -170,7 +177,7 @@ def test_hush_execution_uses_reference_and_fixed_child(monkeypatch, tmp_path):
         return 0, b'{"result":{"ok":true}}', b""
 
     monkeypatch.setattr("argo.providers.command", invoke)
-    profile = CodingProfile(protocol="anthropic", credential="provider-key", base_url="https://example.com/v1")
+    profile = CodingProfile(name="Fixture", protocol="anthropic", credential="provider-key", base_url="https://example.com/v1", model="fixture-model")
     assert generate(profile, [{"role": "user", "content": "JSON"}], SCHEMA) == {"ok": True}
     args, payload = calls[0]
     assert args[1:8] == ["run", "--name", "provider-key", "--env", "ARGO_PROVIDER_KEY", "--redact", "--"]
@@ -200,7 +207,7 @@ def test_non_python_changes_are_written_and_reported_as_untested(tmp_path):
         {"action": "finish", "parameters": {"summary": "Created the JavaScript module; runtime was not tested"}},
     ]
     with endpoint("openai", replies) as (profile, _):
-        result = run_agent("Create hello.js", tmp_path / "runs", project=project, coding=profile, use_mcp=False)
+        result = run_agent("Create hello.js", tmp_path / "runs", project=project, coordinator=profile, use_mcp=False)
     assert result["status"] == "complete"
     assert (project / "hello.js").read_text() == "export const greeting = 'hello';\n"
     report = json.loads(Path(result["report"]).with_suffix(".json").read_text())
@@ -248,7 +255,7 @@ def test_agent_uses_selected_endpoint_and_changes_real_project(tmp_path, monkeyp
     project.mkdir()
     (project / "app.py").write_text("def add(a, b):\n    return a - b\n")
     with endpoint(protocol, responses()) as (profile, records):
-        result = run_agent("Fix addition", tmp_path / "runs", project=project, coding=profile, use_mcp=False, max_steps=4)
+        result = run_agent("Fix addition", tmp_path / "runs", project=project, coordinator=profile, use_mcp=False, max_steps=4)
     assert result["status"] == "complete", result
     generations = [row for row in records if row["method"] == "POST"]
     assert len(generations) == 4

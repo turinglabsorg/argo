@@ -5,7 +5,7 @@ with three fresh probes recorded as bounded evidence: a positive control
 (allowed access works), a negative control (denial path works) and the
 regression asserting expected secure behavior. All probes exit through the
 engagement broker with the same role-bound Hush credentials as web.matrix.
-Qwen must approve a conclusive interpretation before the verdict is accepted,
+The configured reviewer must approve a conclusive interpretation before the verdict is accepted,
 and the reproduction probes are locked so a fix is retested with the same
 requests. Findings keep separate confirmed, rejected and incomplete outcomes.
 """
@@ -19,7 +19,7 @@ import httpx
 from jsonschema import ValidationError
 
 import argo.finding_review as finding_review
-from argo.agent_models import QWEN, local_model_error, review_response
+from argo.agent_models import review_error, review_response
 from argo.context_budget import estimate_tokens
 from argo.evidence import clean, read_evidence
 from argo.finding_review import (
@@ -123,7 +123,7 @@ request budget and are recorded as evidence; never include secrets or credential
 Inspect the observed statuses and fields, then call findings.web_verdict with the exact latest
 test evidence ID and the interpretation the probes support: reproduced (controls passed, regression
 failed), refuted (controls and regression passed), fixed (the original reproduction probes, unchanged,
-now all pass) or inconclusive. Conclusive verdicts require bound Qwen approval, exactly like source
+now all pass) or inconclusive. Conclusive verdicts require bound reviewer approval, exactly like source
 findings. Original reproduction probes are locked for retesting a fix. Defer only for an observed
 blocker with evidence. Pending web findings block finish; resolve each one.
 """
@@ -412,7 +412,7 @@ def web_verdict_guidance(item, result, require_review=True):
     if guidance["allowed_interpretations"] == ["inconclusive"]:
         guidance["next_step"] = "Inspect the failing probe diagnostics, repair the actual probe/credential/environment issue and rerun findings.web_test, or record inconclusive with the latest evidence ID."
     elif guidance["allowed_interpretations"]:
-        guidance["next_step"] = "Inspect the probe outcomes, then use the exact latest_test_evidence_id with an eligible interpretation. Eligibility is not proof." + (" Conclusive verdicts still require bound Qwen approval." if require_review else " Local reviews were disabled by the operator; runtime gates still apply.")
+        guidance["next_step"] = "Inspect the probe outcomes, then use the exact latest_test_evidence_id with an eligible interpretation. Eligibility is not proof." + (" Conclusive verdicts still require bound reviewer approval." if require_review else " Model reviews were disabled by the operator; runtime gates still apply.")
     return guidance
 
 
@@ -429,7 +429,7 @@ def ensure_web_review(item, arguments, result, evidence_path, record_result, che
         baseline = item["verification"]["reproduction"]
         original = approved_review(item, "reproduced", baseline["test_evidence_id"])
         if not original:
-            raise ValueError("The original reproduction has no approved Qwen finding review")
+            raise ValueError("The original reproduction has no approved reviewer finding assessment")
         before = read_evidence(evidence_path, baseline["test_evidence_id"])["data"]["result"]
         context["before"] = {
             "finding": context["finding"], "proposed_verdict": "reproduced",
@@ -446,6 +446,8 @@ def ensure_web_review(item, arguments, result, evidence_path, record_result, che
     if cached and cached["context_sha256"] == fingerprint:
         read_evidence(evidence_path, cached["evidence_id"])
         return cached["evidence_id"]
+    if finding_review.REVIEWER is None:
+        raise ValueError("No reviewer role is configured. Set one with: argo models --set-role reviewer PROFILE")
     on_progress(status=reviewer_label() + " · " + metadata["phase"] + " review", text=item["title"], provisional=True)
     payload, encoding = review_payload(context)
     instructions = REVIEW_SYSTEM + ("\n" + SHARED_CONTEXT if encoding != "json" else "")
@@ -453,14 +455,13 @@ def ensure_web_review(item, arguments, result, evidence_path, record_result, che
     messages = [{"role": "system", "content": instructions}, {"role": "user", "content": payload}]
     try:
         answer = {"model": reviewer_model(), "status": "complete", **review_response(
-            QWEN, messages, REVIEW_SCHEMA, check,
+            finding_review.REVIEWER, messages, REVIEW_SCHEMA, check,
             on_text=lambda text: on_progress(text=text, provisional=True),
             on_reasoning=lambda text: on_progress(reasoning=text),
             on_status=lambda text: on_progress(status=text),
-            profile=finding_review.REVIEWER,
         )}
     except (httpx.HTTPError, OSError, RuntimeError, ValueError, ValidationError) as exc:
-        message = str(exc) if type(exc) is ValueError else local_model_error(exc)
+        message = str(exc) if type(exc) is ValueError else review_error(exc)
         answer = {"model": reviewer_model(), "status": "failed", "decision": "insufficient_context", "summary": message, "error": message}
     check()
     answer.update(
@@ -471,5 +472,5 @@ def ensure_web_review(item, arguments, result, evidence_path, record_result, che
     on_progress(text=review_text(answer), provisional=False, error=answer["status"] == "failed")
     if answer["status"] != "complete" or answer["decision"] != "agree":
         concerns = " ".join(answer.get("remaining_concerns", []))
-        raise ValueError("Qwen " + metadata["phase"] + " review did not approve (evidence " + identity + "): " + answer["summary"] + " " + concerns)
+        raise ValueError(reviewer_label() + " " + metadata["phase"] + " review did not approve (evidence " + identity + "): " + answer["summary"] + " " + concerns)
     return identity

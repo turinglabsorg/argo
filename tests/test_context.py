@@ -185,7 +185,7 @@ def test_agent_keeps_reviewing_when_auto_compact_cannot_summarize(tmp_path, monk
         calls['actions'] += 1
         return {'action': 'workspace.read', 'parameters': {'path': f"notes{calls['actions']}.txt"}} if calls['actions'] <= 2 else {'action': 'finish', 'parameters': {'summary': 'Reviewed notes. No code edits were needed.'}}
     with endpoint('openai', replies=reply, metadata={'context_length': 16384, 'max_output_tokens': 4096}) as (profile, _):
-        result = run_agent('Review notes.txt', tmp_path / 'runs', coding=profile, project=project, use_mcp=False)
+        result = run_agent('Review notes.txt', tmp_path / 'runs', coordinator=profile, project=project, use_mcp=False)
     assert result['status'] == 'complete', result
     report = json.loads((Path(result['report']).parent / 'report.json').read_text())
     assert calls['actions'] == 3 and calls['summaries'] >= 6
@@ -207,7 +207,7 @@ def test_large_selected_file_reaches_coder_and_write_runs_once(tmp_path):
         {'action': 'finish', 'parameters': {'summary': 'Updated notes, no executable code changed.'}},
     ]
     with endpoint('openai', replies=replies, metadata={'context_length': 1048576, 'max_output_tokens': 943718}) as (profile, records):
-        result = run_agent('Review and update notes', tmp_path / 'runs', coding=profile, project=project, use_mcp=False)
+        result = run_agent('Review and update notes', tmp_path / 'runs', coordinator=profile, project=project, use_mcp=False)
     assert result['status'] == 'complete', result
     assert (project / 'notes.txt').read_text() == 'Reviewed summary.\n'
     generations = [row for row in records if row['method'] == 'POST']
@@ -231,7 +231,7 @@ def test_agent_persists_auto_compact_without_repeating_tools(tmp_path):
         calls['actions'] += 1
         return {'action': 'workspace.read', 'parameters': {'path': f"notes{calls['actions']}.txt"}} if calls['actions'] <= 2 else {'action': 'finish', 'parameters': {'summary': 'Reviewed notes. No code edits were needed.'}}
     with endpoint('openai', replies=reply, metadata={'context_length': 16384, 'max_output_tokens': 4096}) as (profile, _):
-        result = run_agent('Review notes.txt', tmp_path / 'runs', coding=profile, project=project, use_mcp=False)
+        result = run_agent('Review notes.txt', tmp_path / 'runs', coordinator=profile, project=project, use_mcp=False)
     assert result['status'] == 'complete', result
     run = Path(result['report']).parent
     report = json.loads((run / 'report.json').read_text())

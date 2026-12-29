@@ -1,27 +1,15 @@
 import copy
 import hashlib
-import json
 import os
-import time
-from dataclasses import replace
 
-import httpx
 import pytest
 from review_helpers import unpack_review as unpack
 from test_finding_review import ASSESSMENT
 from test_finding_review import review_case as review_case
 from test_providers import endpoint
 
-from argo.agent_models import (
-    QWEN,
-    REVIEWER,
-    LocalModelError,
-    local_structured,
-    review_context_window,
-    review_limits,
-)
 from argo.evidence import read_evidence, verify
-from argo.finding_review import SCHEMA, SYSTEM
+from argo.finding_review import select_reviewer
 from argo.finding_validation import apply_result, hashes
 from argo.review_payload import review_payload
 
@@ -39,7 +27,7 @@ def test_large_bound_finding_and_fix_send_every_value_once_when_repeated(review_
     apply_result(snapshot.item, 'findings.test', snapshot.result, 'b' * 64)
     metadata = {'capabilities': ['completion', 'thinking'], 'model_info': {'general.architecture': 'qwen35', 'qwen35.context_length': 262144}}
     with endpoint('ollama', replies=lambda _: ASSESSMENT, metadata=metadata) as (local, requests):
-        monkeypatch.setattr('argo.inference.ENDPOINT', local.base_url)
+        select_reviewer(local)
         run()
         apply_result(snapshot.item, 'findings.verdict', {'state': 'reproduced', 'explanation': 'Protocol fixture reproduction'}, 'd' * 64)
         snapshot.files['access.py'] += '\nfixed = True\n'
@@ -58,10 +46,7 @@ def test_large_bound_finding_and_fix_send_every_value_once_when_repeated(review_
         assert saved['review_input']['encoding'] == 'shared-json-v1'
         assert saved['review_input']['sha256'] == hashlib.sha256(payload.encode()).hexdigest()
         assert unpack(payload) == saved['review_context']
-        assert chat['options']['num_ctx'] <= 262144
-        original = [{'role': 'system', 'content': SYSTEM}, {'role': 'user', 'content': json.dumps(saved['review_context'])}]
-        with pytest.raises(LocalModelError, match='advertised context'):
-            review_context_window(QWEN, original, SCHEMA, metadata)
+        assert chat['options']['num_ctx'] == 262144
     after = unpack(chats[-1]['messages'][-1]['content'])
     payloads = [chat['messages'][-1]['content'] for chat in chats]
     assert len(os.path.commonprefix(payloads)) > 0.8 * min(map(len, payloads))
@@ -86,31 +71,3 @@ def test_shared_payload_roundtrip_and_reference_collision(context):
     payload, encoding = review_payload(context)
     assert unpack(payload) == original == context
     assert encoding == ('json' if 'runtime' in context else 'shared-json-v1')
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('model,phase', [(QWEN, 'prefill'), (QWEN, 'large_prefill'), (QWEN, 'idle'), (QWEN, 'deadline'), (REVIEWER, 'prefill')])
-async def test_qwen_prefill_wait_preserves_stream_idle_and_total_deadline(monkeypatch, model, phase):
-    limits = replace(review_limits(model), read_timeout=0.1, deadline=0.25 if phase in {'deadline', 'large_prefill'} else 3)
-    monkeypatch.setattr('argo.agent_models.review_limits', lambda _: limits)
-    # The generation floor is a physical token rate, not a budget this fixture shrinks, so a
-    # short deadline only means anything once emitting the granted output costs nothing. The
-    # floor still rounds up to a second, which is why the deadline phase waits longer than that.
-    monkeypatch.setattr('argo.agent_models.SLOWEST_TOKENS_PER_SECOND', 10 ** 6)
-
-    def chunks(_):
-        if phase == 'idle':
-            yield {'message': {'thinking': 'Fixture activity'}, 'done': False}
-        time.sleep(1.5 if phase == 'deadline' else 0.5)
-        yield {'message': {'content': json.dumps(ASSESSMENT)}, 'done': True}
-
-    metadata = {'model_info': {'general.architecture': 'qwen35', 'qwen35.context_length': 262144}} if phase == 'large_prefill' else None
-    messages = [{'role': 'user', 'content': 'Complete large context\n' * 17000}] if phase == 'large_prefill' else []
-    with endpoint('ollama', chunks=chunks, metadata=metadata) as (local, _):
-        monkeypatch.setattr('argo.inference.ENDPOINT', local.base_url)
-        if model == QWEN and phase in {'prefill', 'large_prefill'}:
-            result = await local_structured(model, messages, SCHEMA, lambda: None, 4096, None, None)
-            assert result == ASSESSMENT
-        else:
-            with pytest.raises(LocalModelError if phase == 'deadline' else httpx.ReadTimeout):
-                await local_structured(model, messages, SCHEMA, lambda: None, 4096, None, None)
