@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 from test_providers import endpoint
 from test_webmatrix import lab, matrix_engagement
+from test_webrepro import broker_hush as broker_hush
 
 from argo.confirmation import CLEAN, NONE, REVIEWER, confirmation_of, describe
 from argo.evidence import EvidenceStore, read_evidence
@@ -18,9 +19,6 @@ from argo.webretest import ROLES, isolated_payload, select_retester
 TITLE = "Sentinel finding title that the isolated lane must never see"
 EXPLANATION = "Sentinel explanation text for the isolated lane"
 REMEDIATION = "Sentinel remediation text"
-APPROVAL = {"decision": "agree", "summary": "Probes bind to the claimed object",
-            "test_assessment": "Controls and regression leave through the broker",
-            "remaining_concerns": []}
 ISOLATED_ANSWER = {"decision": "confirmed", "exchange": "exchange-3",
                    "reason": "the field appears in the recorded proof body"}
 
