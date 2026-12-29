@@ -54,7 +54,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._json(401, {"error": "Invalid token"})
         elif self.path == "/api/auth/refresh":
-            if data.get("refreshToken") == "refresh-good":
+            if data.get("refreshToken") in {"refresh-good", "refresh-issued"}:
                 self._json(200, {"accessToken": "access-refreshed"})
             else:
                 self._json(401, {"error": "Invalid token"})
@@ -101,14 +101,17 @@ def engagement(endpoint, **cred_kw):
     ).model_dump(mode="json")
 
 
-def run_worker(payload, secret):
+def run_worker(payload, secret, cache_dir=None):
+    env = {**__import__("os").environ, "ARGO_WEB_CREDENTIAL": secret}
+    if cache_dir:
+        env["ARGO_WEB_AUTH_CACHE_DIR"] = str(cache_dir)
     return subprocess.run(
         [sys.executable, "-I", "-m", "argo.webauth_worker"],
         input=json.dumps(payload),
         text=True,
         capture_output=True,
         timeout=15,
-        env={**__import__("os").environ, "ARGO_WEB_CREDENTIAL": secret},
+        env=env,
     )
 
 
@@ -231,3 +234,22 @@ def test_preview_helper_reads_portal_preview_cookie():
         assert process.returncode == 0, process.stderr
         assert process.stdout.strip() == "preview-cookie-session"
         assert process.stderr == ""
+
+
+def test_magic_link_second_request_reuses_cached_refresh(tmp_path):
+    with server() as endpoint:
+        payload = {
+            "engagement": engagement(endpoint, auth="magic_link"),
+            "credential": "citizen",
+            "url": endpoint + "/api/me",
+            "method": "GET",
+        }
+        first = json.loads(run_worker(payload, "magic-good", cache_dir=tmp_path).stdout)
+        assert first["result"]["status"] == 200
+        assert first["result"]["requests_used"] == 2  # verify + protected request
+        cached = list(tmp_path.iterdir())
+        assert len(cached) == 1 and cached[0].stat().st_mode & 0o777 == 0o600
+        # Magic token is single-use: second call must refresh, not re-verify.
+        second = json.loads(run_worker(payload, "magic-good", cache_dir=tmp_path).stdout)
+        assert second["result"]["status"] == 200
+        assert second["result"]["requests_used"] == 2  # refresh + protected request

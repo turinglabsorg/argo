@@ -7,6 +7,7 @@ declared origin, and scrubbed from every byte returned to the controller.
 
 import hashlib
 import json
+from pathlib import Path
 import os
 import subprocess
 import sys
@@ -59,36 +60,79 @@ def _exchange_idempotency(secret):
     return "magic-" + hashlib.sha256(secret.encode()).hexdigest()[:32]
 
 
+def _session_cache_path(credential):
+    base = Path(os.environ.get("ARGO_WEB_AUTH_CACHE_DIR") or (Path.home() / ".cache" / "argo" / "webauth"))
+    key = hashlib.sha256(f"{credential.hush_ref}|{credential.origin}".encode()).hexdigest()[:32]
+    return base / (key + ".refresh")
+
+
+def _read_cached_refresh(credential):
+    try:
+        value = _session_cache_path(credential).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return value or None
+
+
+def _store_cached_refresh(credential, refresh_token):
+    try:
+        path = _session_cache_path(credential)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.parent.chmod(0o700)
+        path.write_text(refresh_token, encoding="utf-8")
+        path.chmod(0o600)
+    except OSError:
+        pass  # Cache is an optimization; the magic-link exchange still works.
+
+
+def _post_token(broker, credential, path, field, value, preview_session):
+    try:
+        response = broker.request(
+            credential.origin + path,
+            "POST",
+            body=json.dumps({field: value}),
+            idempotency_key=_exchange_idempotency(value),
+            extra_headers=({"X-Portal-Preview": preview_session} if preview_session else None),
+        )
+    except ScopeError:
+        raise
+    if response["status"] not in {200, 201}:
+        return None
+    try:
+        parsed = json.loads(response["body"].decode("utf-8", errors="replace"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    token = parsed.get("accessToken") or parsed.get("access_token")
+    if not isinstance(token, str) or not token:
+        return None
+    refresh = parsed.get("refreshToken") or parsed.get("refresh_token")
+    if isinstance(refresh, str) and refresh:
+        _store_cached_refresh(credential, refresh)
+    return token
+
+
 def _exchange(broker, credential, secret, preview_session=None):
     """Exchange a magic-link token (or, as fallback, a refresh token) for an access token.
 
-    The secret and every issued token stay in this child process only; only the
-    resulting Bearer header is used, on the credential's own origin.
+    Magic-link tokens are single-use, so the refresh token issued by the first
+    exchange is cached locally (mode 600) and reused for later requests; the
+    secret itself is only spent again when the cached refresh token fails.
     """
-    for path, field in (("/api/auth/magic-link/verify", "token"), ("/api/auth/refresh", "refreshToken")):
-        try:
-            response = broker.request(
-                credential.origin + path,
-                "POST",
-                body=json.dumps({field: secret}),
-                idempotency_key=_exchange_idempotency(secret),
-                extra_headers=(
-                    {"X-Portal-Preview": preview_session} if preview_session else None
-                ),
-            )
-        except ScopeError:
-            raise
-        if response["status"] not in {200, 201}:
-            continue
-        try:
-            parsed = json.loads(response["body"].decode("utf-8", errors="replace"))
-        except (ValueError, UnicodeDecodeError):
-            continue
-        token = parsed.get("accessToken") or parsed.get("access_token") if isinstance(parsed, dict) else None
-        if isinstance(token, str) and token:
+    cached = _read_cached_refresh(credential)
+    if cached:
+        token = _post_token(broker, credential, "/api/auth/refresh", "refreshToken", cached, preview_session)
+        if token:
             return token
-        raise ScopeError("Magic-link exchange failed")
+    token = _post_token(broker, credential, "/api/auth/magic-link/verify", "token", secret, preview_session)
+    if token:
+        return token
+    token = _post_token(broker, credential, "/api/auth/refresh", "refreshToken", secret, preview_session)
+    if token:
+        return token
     raise ScopeError("Magic-link exchange failed")
+
 
 
 def send(
