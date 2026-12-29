@@ -524,6 +524,104 @@ def deduplicate(findings):
     return unique
 
 
+NUCLEI_MIN_FAMILY_SECONDS = 15
+
+
+def _template_families(manifest_path=None):
+    """The curated template families a scan can run one at a time.
+
+    The manifest path is untrusted input from the run configuration, so a layout that is not
+    folded into two directory levels is not split: a single family covering the whole set is
+    returned and the scan keeps the unsplit behaviour.
+    """
+    data = json.loads(Path(manifest_path or TEMPLATE_MANIFEST).read_text())
+    templates = data.get("templates") if isinstance(data, dict) else None
+    entries = templates.get("files") if isinstance(templates, dict) else None
+    if not isinstance(entries, list):
+        entries = data.get("files") if isinstance(data, dict) else None
+    if not isinstance(entries, list) or not entries:
+        return [{"subset": None, "templates": 0}]
+    counts = {}
+    for entry in entries:
+        name = str(entry.get("path", "")) if isinstance(entry, dict) else ""
+        parts = name.split("/")
+        if len(parts) < 3:
+            return [{"subset": None, "templates": len(entries)}]
+        family = "/".join(parts[:2])
+        counts[family] = counts.get(family, 0) + 1
+    return [{"subset": name, "templates": counts[name]} for name in sorted(counts)]
+
+
+def _nuclei_runs(families, deadline):
+    """One template family per run, each with its share of what is left of the tool deadline.
+
+    The share is weighted by the number of templates and recomputed before every run, so a
+    family that finishes early hands its slack to the families after it instead of the whole
+    set being killed by a single deadline.
+    """
+    pending = list(families)
+    while pending:
+        item = pending[0]
+        remaining = deadline - time.monotonic()
+        total = sum(family["templates"] for family in pending) or 0
+        weight = item["templates"] or 0
+        share = remaining if not total else remaining * weight / total
+        seconds = int(share)
+        if seconds < NUCLEI_MIN_FAMILY_SECONDS and len(pending) > 1:
+            yield from ({**family, "timeout": None} for family in pending)
+            return
+        pending.pop(0)
+        yield {**item, "timeout": seconds}
+
+
+def _family_label(item):
+    subset = item.get("subset")
+    return f"the {subset} template family" if subset else "the curated template set"
+
+
+def _run_nuclei_family(
+    docker, image, network_name, target, proxy_host, proxy_port, templates, output_directory,
+    ca_directory, subset, seconds, check,
+):
+    container = "argo-" + uuid.uuid4().hex
+    arguments = _docker_arguments(
+        docker, "nuclei", image, container, network_name, seconds, target,
+        proxy_host, proxy_port, templates, output_directory, None, ca_directory, subset,
+    )
+    started = time.monotonic()
+    records, parse_errors, error = [], 0, ""
+    try:
+        exit_code, stdout, stderr = command(arguments, seconds + 10, check)
+    except AdapterTimeoutError:
+        return {
+            "container": container, "exit_code": None, "stdout": "", "stderr": "",
+            "records": [], "parse_errors": 0, "error": "", "elapsed": time.monotonic() - started,
+        }
+    except (OSError, ValueError) as exc:
+        return {
+            "container": container, "exit_code": None, "stdout": "", "stderr": "",
+            "records": [], "parse_errors": 0, "error": str(exc), "elapsed": time.monotonic() - started,
+        }
+    stdout = stdout.decode(errors="replace") if isinstance(stdout, bytes) else stdout
+    stderr = stderr.decode(errors="replace") if isinstance(stderr, bytes) else stderr
+    for line in (stdout or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            record = json.loads(line)
+            if isinstance(record, dict):
+                record.pop("template-encoded", None)
+            records.append(record)
+        except ValueError:
+            parse_errors += 1
+    return {
+        "container": container, "exit_code": exit_code, "stdout": stdout, "stderr": stderr,
+        "records": records, "parse_errors": parse_errors, "error": error,
+        "elapsed": time.monotonic() - started,
+    }
+
+
 def scan_web(tool, session, url, docker="docker", templates=None, template_manifest=None, subset=None):
     engagement = session.engagement
     broker = session.broker
@@ -581,7 +679,7 @@ def scan_web(tool, session, url, docker="docker", templates=None, template_manif
             os.chmod(output_directory, 0o777)
             zap_home = tempfile.mkdtemp(prefix="argo-zaphome-")
             os.chmod(zap_home, 0o777)
-        container = "argo-" + uuid.uuid4().hex
+        container, containers = None, []
         relay_container = None
         network_created = False
         try:
@@ -626,60 +724,117 @@ def scan_web(tool, session, url, docker="docker", templates=None, template_manif
                         store, tool, target, image, "unavailable", template_info, gaps, findings,
                         records, broker, before, denied, denials,
                     )
-            arguments = _docker_arguments(
-                docker, tool, image, container, network_name, timeout_seconds, target,
-                proxy_host, proxy_port, templates_dir, output_directory, zap_home, ca_directory, subset,
-            )
-            scanner_started = time.monotonic()
-            try:
-                exit_code, stdout, stderr = command(arguments, timeout_seconds + 10, check)
-                stdout = stdout.decode(errors="replace") if isinstance(stdout, bytes) else stdout
-                stderr = stderr.decode(errors="replace") if isinstance(stderr, bytes) else stderr
-            except AdapterTimeoutError:
-                detail = ""
-                if tool == "zap":
+            if tool == "nuclei":
+                plan = (
+                    _nuclei_runs(_template_families(template_manifest), broker.deadline)
+                    if subset is None
+                    else iter([{"subset": subset, "templates": None, "timeout": timeout_seconds}])
+                )
+                outcomes, parse_errors = [], 0
+                for run in plan:
+                    if run["timeout"] is None:
+                        outcomes.append({**run, "outcome": "not run", "elapsed": 0})
+                        continue
+                    outcome = _run_nuclei_family(
+                        docker, image, network_name, target, proxy_host, proxy_port, templates_dir,
+                        output_directory, ca_directory, run["subset"], run["timeout"], check,
+                    )
+                    containers.append(outcome["container"])
+                    parse_errors += outcome["parse_errors"]
+                    records.extend(outcome["records"])
+                    if outcome["error"]:
+                        gaps.append(f"{tool}: {_family_label(run)} failed ({redact(outcome['error'])[:200]})")
+                        outcomes.append({**run, "outcome": "failed", "elapsed": outcome["elapsed"]})
+                    elif outcome["exit_code"] is None:
+                        outcomes.append(
+                            {**run, "outcome": "cut", "elapsed": outcome["elapsed"], "exit_code": None}
+                        )
+                    elif outcome["exit_code"] != 0 and outcome["elapsed"] >= run["timeout"] - 2:
+                        outcomes.append(
+                            {**run, "outcome": "cut", "elapsed": outcome["elapsed"],
+                             "exit_code": outcome["exit_code"]}
+                        )
+                    elif outcome["exit_code"] != 0:
+                        gaps.append(
+                            f"{tool}: {_family_label(run)} failed"
+                            f" (exit {outcome['exit_code']} {_reason(outcome['stderr'] or outcome['stdout'])})"
+                        )
+                        outcomes.append({**run, "outcome": "failed", "elapsed": outcome["elapsed"]})
+                    else:
+                        outcomes.append({**run, "outcome": "complete", "elapsed": outcome["elapsed"]})
+                for item in outcomes:
+                    if item["outcome"] == "cut":
+                        stopped = f"stopped after {int(item['elapsed'])}s"
+                        if item.get("exit_code") is not None:
+                            stopped += f", exit {item['exit_code']}"
+                        gaps.append(
+                            f"nuclei: {_family_label(item)} exceeded its {item['timeout']}s slice of the"
+                            f" {engagement.limits.max_tool_seconds}s tool deadline ({stopped});"
+                            " that template family was not covered in this block"
+                        )
+                    elif item["outcome"] == "not run":
+                        gaps.append(
+                            f"nuclei: {_family_label(item)} was not run: the tool deadline was spent by the"
+                            " families before it; run it in its own block"
+                        )
+                if len(outcomes) > 1:
+                    completed = [item for item in outcomes if item["outcome"] == "complete"]
+                    uncovered = [item for item in outcomes if item["outcome"] != "complete"]
+                    summary = f"nuclei: {len(completed)} of {len(outcomes)} template families completed in this block"
+                    if completed:
+                        summary += " (" + ", ".join(
+                            f"{_family_label(item)} in {int(item['elapsed'])}s" for item in completed
+                        ) + ")"
+                    if uncovered:
+                        summary += "; not covered: " + ", ".join(
+                            _family_label(item) + (f" ({item['templates']} templates)" if item["templates"] else "")
+                            for item in uncovered
+                        )
+                    gaps.append(summary)
+                if parse_errors:
+                    gaps.append(f"{tool}: scanner emitted {parse_errors} unparsable output line(s)")
+                findings = deduplicate(normalize_nuclei(records, target))
+                status = "completed" if any(item["outcome"] == "complete" for item in outcomes) else "failed"
+                if any(item["outcome"] == "failed" for item in outcomes) or (parse_errors and not records):
+                    status = "failed"
+                if isinstance(template_info, dict):
+                    template_info = {
+                        **template_info,
+                        "families": [
+                            {
+                                key: item.get(key)
+                                for key in ("subset", "templates", "timeout", "outcome", "elapsed")
+                            }
+                            for item in outcomes
+                        ],
+                    }
+            else:
+                container = "argo-" + uuid.uuid4().hex
+                containers.append(container)
+                arguments = _docker_arguments(
+                    docker, tool, image, container, network_name, timeout_seconds, target,
+                    proxy_host, proxy_port, templates_dir, output_directory, zap_home, ca_directory, subset,
+                )
+                try:
+                    exit_code, stdout, stderr = command(arguments, timeout_seconds + 10, check)
+                    stdout = stdout.decode(errors="replace") if isinstance(stdout, bytes) else stdout
+                    stderr = stderr.decode(errors="replace") if isinstance(stderr, bytes) else stderr
+                except AdapterTimeoutError:
+                    detail = ""
                     try:
                         detail = _reason((Path(output_directory) / "zap.out").read_bytes()[-2000:])
                     except OSError:
                         detail = ""
-                gaps.append(f"{tool}: scan exceeded the {timeout_seconds}s tool deadline" + (f" ({detail})" if detail else ""))
-                exit_code, stdout, stderr = None, "", ""
-            except (OSError, ValueError) as exc:
-                gaps.append(f"{tool}: scanner failed ({redact(str(exc))[:200]})")
-                exit_code, stdout, stderr = None, "", ""
-            denials, denied = proxy.denial_report()
-            if exit_code is None:
-                status = "failed"
-            elif tool == "nuclei":
-                if exit_code != 0:
-                    elapsed = time.monotonic() - scanner_started
-                    if elapsed >= timeout_seconds - 2:
-                        gaps.append(
-                            f"{tool}: scan exceeded the {timeout_seconds}s tool deadline"
-                            f" (scanner stopped after {int(elapsed)}s, exit {exit_code}); coverage is incomplete"
-                        )
-                    else:
-                        gaps.append(f"{tool}: isolated scanner failed (exit {exit_code} {_reason(stderr or stdout)})")
+                    gaps.append(
+                        f"{tool}: scan exceeded the {timeout_seconds}s tool deadline" + (f" ({detail})" if detail else "")
+                    )
+                    exit_code, stdout, stderr = None, "", ""
+                except (OSError, ValueError) as exc:
+                    gaps.append(f"{tool}: scanner failed ({redact(str(exc))[:200]})")
+                    exit_code, stdout, stderr = None, "", ""
+                if exit_code is None:
                     status = "failed"
-                else:
-                    parse_errors = 0
-                    for line in stdout.splitlines():
-                        line = line.strip()
-                        if not line:
-                            continue
-                        try:
-                            record = json.loads(line)
-                            if isinstance(record, dict):
-                                record.pop("template-encoded", None)
-                            records.append(record)
-                        except ValueError:
-                            parse_errors += 1
-                    if parse_errors:
-                        gaps.append(f"{tool}: scanner emitted {parse_errors} unparsable output line(s)")
-                    findings = deduplicate(normalize_nuclei(records, target))
-                    status = "failed" if parse_errors and not records else "completed"
-            else:
-                if exit_code not in (0, 1, 2):
+                elif exit_code not in (0, 1, 2):
                     detail = _reason(stderr or stdout)
                     try:
                         log_tail = _reason((Path(output_directory) / "zap.out").read_bytes()[-2000:])
@@ -717,6 +872,7 @@ def scan_web(tool, session, url, docker="docker", templates=None, template_manif
                             + (f"; {detail}" if detail else "")
                         )
                         status = "failed"
+            denials, denied = proxy.denial_report()
             if denied:
                 gaps.append(_denial_gap(tool, denied, denials))
             if status == "completed" and broker.requests == before:
@@ -727,7 +883,7 @@ def scan_web(tool, session, url, docker="docker", templates=None, template_manif
         finally:
             if proxy is not None:
                 proxy.stop()
-            for name in (container, relay_container):
+            for name in [*containers, container, relay_container]:
                 if not name:
                     continue
                 try:

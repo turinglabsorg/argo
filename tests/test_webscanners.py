@@ -806,3 +806,179 @@ def test_running_proxy_denials_reach_the_web_scan_evidence(tmp_path):
     reasons = {item["reason"] for item in stored["denials"]}
     assert len(reasons) == 3
     assert "3 target(s):" not in gaps[0] and gaps[0].count('target(s): "') == 3
+
+
+@pytest.mark.live
+def test_live_nuclei_scan_completes_each_template_family(tmp_path):
+    with target() as endpoint:
+        session = make_session(tmp_path, endpoint, seconds=120, budget=400)
+        directory, manifest = template_families_fixture(tmp_path)
+        result = scan_web("nuclei", session, endpoint + "/", templates=directory, template_manifest=manifest)
+        assert result["status"] == "completed", result["gaps"]
+        assert any("2 of 2 template families completed in this block" in gap for gap in result["gaps"])
+        assert {item["rule"] for item in result["findings"]} == {
+            "nuclei.argo-fixture-exposure", "nuclei.argo-fixture-config",
+        }
+        stored = read_evidence(session.store.path, result["evidence_id"])["data"]
+        families = stored["templates"]["families"]
+        assert [item["subset"] for item in families] == ["http/exposures", "http/misconfiguration"]
+        assert all(item["outcome"] == "complete" for item in families)
+
+
+def template_families_fixture(tmp_path):
+    directory = tmp_path / "templates"
+    bodies = {
+        "http/exposures/argo-fixture-exposure.yaml": "exposure",
+        "http/misconfiguration/argo-fixture-config.yaml": "config",
+    }
+    entries, lines = [], ""
+    for name, token in bodies.items():
+        path = directory / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            f"id: argo-fixture-{token}\n"
+            "info:\n"
+            f"  name: Fixture {token} marker\n"
+            "  author: argo-fixture\n"
+            "  severity: low\n"
+            "  description: Fixture template for the Argo family split test.\n"
+            "  remediation: Fixture remediation.\n"
+            "  classification:\n"
+            "    cwe-id: CWE-200\n"
+            "http:\n"
+            "  - method: GET\n"
+            "    path:\n"
+            "      - '{{BaseURL}}/deep'\n"
+            "    matchers:\n"
+            "      - type: word\n"
+            "        words:\n"
+            "          - 'deep leaf'\n"
+        )
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        entries.append({"path": name, "sha256": digest, "size_bytes": path.stat().st_size})
+        lines += f"{digest}  {name}\n"
+    manifest = {
+        "templates": {
+            "source": {"repo": "https://example.invalid/templates", "commit": "0" * 40},
+            "aggregate_sha256": hashlib.sha256(lines.encode()).hexdigest(),
+            "files": entries,
+        }
+    }
+    manifest_path = tmp_path / "templates.lock.json"
+    manifest_path.write_text(json.dumps(manifest))
+    return directory, manifest_path
+
+
+def family_docker(tmp_path, endpoint, exit_for_family=None):
+    log = tmp_path / "docker.log"
+    fake = tmp_path / "fake-docker-families"
+    fail = (
+        f'    if [ "$token" = "{exit_for_family}" ]; then exit 3; fi\n' if exit_for_family else ""
+    )
+    fake.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "$*" >> {log}\n'
+        'case "$1 $2" in\n'
+        "  'network create') exit 0;;\n"
+        "  'network inspect') echo 127.0.0.1; exit 0;;\n"
+        "  'network rm') exit 0;;\n"
+        "esac\n"
+        'case "$1" in\n'
+        "  run)\n"
+        '    prev=""; family=""; proxyurl=""\n'
+        '    for arg in "$@"; do\n'
+        '      if [ "$prev" = "-t" ]; then family="$arg"; fi\n'
+        '      if [ "$prev" = "-proxy" ]; then proxyurl="$arg"; fi\n'
+        '      prev="$arg"\n'
+        "    done\n"
+        '    token=$(basename "$family")\n'
+        + fail +
+        '    curl -s -o /dev/null -x "$proxyurl" "' + endpoint + '/deep" || true\n'
+        '    curl -s -o /dev/null -x "$proxyurl" "' + endpoint + '/logout" || true\n'
+        "    printf '{\"template-id\":\"argo-fixture-%s\",\"info\":{\"name\":\"Fixture %s marker\","
+        "\"severity\":\"low\"},\"matched-at\":\"" + endpoint + "/deep\"}\n' \"$token\" \"$token\"\n"
+        "    ;;\n"
+        "esac\n"
+        "exit 0\n"
+    )
+    fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+    return fake, log
+
+
+def test_nuclei_scan_plans_one_template_family_per_run(tmp_path, monkeypatch):
+    from argo import webscanners
+
+    with target() as endpoint:
+        session = make_session(tmp_path, endpoint, seconds=60, budget=200)
+        directory, manifest = template_families_fixture(tmp_path)
+        fake, log = family_docker(tmp_path, endpoint)
+        monkeypatch.setattr(webscanners, "_docker_desktop", lambda docker: False)
+        result = scan_web(
+            "nuclei", session, endpoint + "/deep", docker=str(fake),
+            templates=directory, template_manifest=manifest,
+        )
+        runs = [line for line in log.read_text().splitlines() if line.startswith("run ")]
+        assert result["status"] == "completed", result["gaps"]
+        assert len(runs) == 2, runs
+        assert "-t /templates/http/exposures" in runs[0]
+        assert "-t /templates/http/misconfiguration" in runs[1]
+        assert sorted(item["rule"] for item in result["findings"]) == [
+            "nuclei.argo-fixture-exposures", "nuclei.argo-fixture-misconfiguration",
+        ]
+        assert any("2 of 2 template families completed in this block" in gap for gap in result["gaps"])
+        assert any("refused by the broker" in gap for gap in result["gaps"]), result["gaps"]
+        stored = read_evidence(session.store.path, result["evidence_id"])["data"]
+        families = stored["templates"]["families"]
+        assert [item["subset"] for item in families] == ["http/exposures", "http/misconfiguration"]
+        assert all(item["outcome"] == "complete" for item in families)
+        assert all(item["timeout"] >= webscanners.NUCLEI_MIN_FAMILY_SECONDS for item in families)
+        assert families[0]["timeout"] <= 60
+        assert stored["denied_requests"] == 2, stored["denials"]
+        assert all(item["target"].endswith("/logout") for item in stored["denials"])
+
+
+def test_nuclei_scan_declares_a_family_it_could_not_reach(tmp_path, monkeypatch):
+    from argo import webscanners
+
+    with target() as endpoint:
+        session = make_session(tmp_path, endpoint, seconds=20, budget=200)
+        directory, manifest = template_families_fixture(tmp_path)
+        fake, log = family_docker(tmp_path, endpoint)
+        monkeypatch.setattr(webscanners, "_docker_desktop", lambda docker: False)
+        result = scan_web(
+            "nuclei", session, endpoint + "/deep", docker=str(fake),
+            templates=directory, template_manifest=manifest,
+        )
+        assert not [line for line in log.read_text().splitlines() if line.startswith("run ")]
+        assert result["status"] == "failed" and result["findings"] == []
+        assert sum("was not run" in gap for gap in result["gaps"]) == 2
+        assert any("0 of 2 template families completed" in gap for gap in result["gaps"])
+
+
+def test_nuclei_family_failure_keeps_the_other_family_gap_separate(tmp_path, monkeypatch):
+    from argo import webscanners
+
+    with target() as endpoint:
+        session = make_session(tmp_path, endpoint, seconds=60, budget=200)
+        directory, manifest = template_families_fixture(tmp_path)
+        fake, log = family_docker(tmp_path, endpoint, exit_for_family="exposures")
+        monkeypatch.setattr(webscanners, "_docker_desktop", lambda docker: False)
+        result = scan_web(
+            "nuclei", session, endpoint + "/deep", docker=str(fake),
+            templates=directory, template_manifest=manifest,
+        )
+        assert result["status"] == "failed"
+        assert any("the http/exposures template family failed (exit 3" in gap for gap in result["gaps"])
+        stored = read_evidence(session.store.path, result["evidence_id"])["data"]
+        outcomes = {item["subset"]: item["outcome"] for item in stored["templates"]["families"]}
+        assert outcomes == {"http/exposures": "failed", "http/misconfiguration": "complete"}
+
+
+def test_template_families_refuses_to_split_an_unmapped_layout(tmp_path):
+    from argo import webscanners
+
+    directory, manifest = template_fixture(tmp_path)
+    assert webscanners._template_families(manifest) == [{"subset": None, "templates": 1}]
+    families = webscanners._template_families()
+    assert [item["subset"] for item in families] == ["http/exposures", "http/miscellaneous", "http/misconfiguration"]
+    assert sum(item["templates"] for item in families) == 517
