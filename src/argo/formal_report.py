@@ -52,6 +52,11 @@ GAP_KEYWORDS = {
     "reviews": ("review", "skipped", "operator"),
 }
 
+SCANS_NOT_RUN = re.compile(
+    r"^Active web scans not executed in this run: (?P<names>.+?)\. (?:Its|Their) coverage is absent, not clean\.$"
+)
+UNRESOLVED = re.compile(r"^Runtime verification unresolved for \d+/\d+ findings: (?P<ids>.+)$")
+
 
 class ReportGateError(ValueError):
     def __init__(self, problems):
@@ -151,12 +156,41 @@ def load_report(run_path):
     return json.loads((path / "report.json").read_text())
 
 
+def _gap_true_in(gap, scans, verdicts):
+    """A per-run gap that the merged data contradicts is not printed again."""
+    text = str(gap)
+    match = SCANS_NOT_RUN.match(text)
+    if match and scans:
+        names = [name.strip() for name in (match.group("names") or match.group("names2")).split(",")]
+        missing = [name for name in names if not any(scan.split(".")[-1] == name for scan in scans)]
+        if not missing:
+            return None
+        return (
+            "Active web scans not executed in the supplied runs: "
+            + ", ".join(missing)
+            + ". Their coverage is absent, not clean."
+        )
+    match = UNRESOLVED.match(text)
+    if match:
+        kept = []
+        for entry in match.group("ids").split(","):
+            entry = entry.strip()
+            name = entry.split(" ")[0].strip("()")
+            if verdicts.get(name) == "pending":
+                kept.append(entry)
+        if not kept:
+            return None
+        return "Runtime verification unresolved for these findings: " + ", ".join(kept)
+    return text
+
+
 def merge_reports(reports):
     """Merge reports in chronological order, latest terminal verdict wins."""
     merged = {}
     order = []
     run_ids = []
     engagement_id = None
+    web_engagement = None
     origins = []
     scans = []
     reviews = set()
@@ -167,6 +201,8 @@ def merge_reports(reports):
         if report.get("reviews"):
             reviews.add(str(report["reviews"]))
         web = report.get("web") or {}
+        if not web_engagement and web.get("engagement"):
+            web_engagement = str(web["engagement"])
         for origin in web.get("origins") or []:
             if origin not in origins:
                 origins.append(origin)
@@ -199,13 +235,16 @@ def merge_reports(reports):
         item = merged[key]
         item["verdict"] = verdict_of(item)
         findings.append(item)
+    coverage = sorted({gap for r in reports for gap in (r.get("coverage_gaps") or [])})
+    verdicts = {finding.get("id"): finding["verdict"] for finding in findings}
+    kept = [gap for gap in (_gap_true_in(gap, scans, verdicts) for gap in coverage) if gap]
     return {
-        "engagement_id": engagement_id or "argo",
+        "engagement_id": web_engagement or engagement_id or "argo",
         "run_ids": run_ids,
         "origins": origins,
         "scans": scans,
         "findings": findings,
-        "coverage_gaps": sorted({gap for r in reports for gap in (r.get("coverage_gaps") or [])}),
+        "coverage_gaps": sorted(set(kept)),
         "reviews": sorted(reviews),
     }
 

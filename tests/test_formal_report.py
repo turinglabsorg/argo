@@ -119,3 +119,33 @@ def test_pdf_text_is_single_byte_winansi():
     assert b"\x97" in pdf
     assert "—".encode() not in pdf
     render_pdf(_report("e" * 32, [_finding("reproduced", explanation="emoji \U0001f600")]))
+
+
+def test_engagement_name_comes_from_the_web_engagement():
+    named = _report("f" * 32, [_finding("pending")], engagement_id="isolated-agent")
+    named["web"] = {"engagement": "ragusapass-active-2026-12-29", "origins": [], "scans": []}
+    assert merge_reports([named])["engagement_id"] == "ragusapass-active-2026-12-29"
+    assert merge_reports([_report("g" * 32, [_finding("pending")])])["engagement_id"] == "eng-1"
+
+
+def test_gaps_contradicted_by_the_merged_runs_disappear():
+    scans_not_run = (
+        "Active web scans not executed in this run: nuclei, zap. Their coverage is absent, not clean."
+    )
+    unresolved = "Runtime verification unresolved for 1/2 findings: abc (pending)"
+    reports = [
+        _report("h" * 32, [_finding("reproduced")], coverage_gaps=[scans_not_run, unresolved]),
+        _report("i" * 32, [_finding("reproduced")], web={"origins": [], "scans": ["web.nuclei", "web.zap"]}),
+    ]
+    gaps = merge_reports(reports)["coverage_gaps"]
+    assert scans_not_run not in gaps
+    assert unresolved not in gaps
+
+
+def test_unresolved_gap_keeps_only_findings_still_pending():
+    gap = "Runtime verification unresolved for 2/2 findings: abc (pending), def (pending)"
+    reports = [
+        _report("j" * 32, [_finding("reproduced"), _finding("pending", id="def")], coverage_gaps=[gap]),
+    ]
+    gaps = merge_reports(reports)["coverage_gaps"]
+    assert gaps == ["Runtime verification unresolved for these findings: def (pending)"]
