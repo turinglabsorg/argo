@@ -74,6 +74,7 @@ class HTTPBroker:
         self, url: str, method: str = "GET", redirects: int = 3, cors_probe=False, retries: int = 1,
         extra_headers: dict | None = None, header_origin: str | None = None,
         body: bytes | str | None = None, idempotency_key: str | None = None,
+        include_set_cookie: bool = False,
     ) -> dict:
         self.check()
         check_authorization(self.engagement)
@@ -205,7 +206,7 @@ class HTTPBroker:
             headers = {
                 k.lower(): v
                 for k, v in response.getheaders()
-                if k.lower() not in {"set-cookie", "authorization", "proxy-authorization"}
+                if k.lower() not in ({"authorization", "proxy-authorization"} | (set() if include_set_cookie else {"set-cookie"}))
             }
             status = response.status
         except (OSError, http.client.HTTPException) as exc:
@@ -218,7 +219,7 @@ class HTTPBroker:
             raise ScopeError("HTTP request deadline exceeded")
         if failure is not None:
             if retries > 0:
-                return self.request(url, method, redirects, cors_probe, retries - 1, extra_headers, header_origin)
+                return self.request(url, method, redirects, cors_probe, retries - 1, extra_headers, header_origin, body, idempotency_key, include_set_cookie)
             raise ScopeError("HTTP transport failed: " + failure)
         if status in REDIRECT_STATUSES and "location" in headers:
             if redirects <= 0:
@@ -229,14 +230,14 @@ class HTTPBroker:
                 extra_headers, header_origin,
             )
         if status in TRANSIENT_STATUSES and retries > 0:
-            return self.request(url, method, redirects, cors_probe, retries - 1, extra_headers, header_origin)
+            return self.request(url, method, redirects, cors_probe, retries - 1, extra_headers, header_origin, body, idempotency_key, include_set_cookie)
         if len(body) > 65536:
             raise ScopeError("HTTP response exceeds evidence limit")
         return {
             "url": url,
             "method": method,
             "status": status,
-            "headers": {k: v for k, v in headers.items() if k in EVIDENCE_HEADERS},
+            "headers": {k: v for k, v in headers.items() if k in EVIDENCE_HEADERS or (include_set_cookie and k.lower() == "set-cookie")},
             "body": body,
             "body_sha256": hashlib.sha256(body).hexdigest(),
             "peer_ip": sorted(addresses)[0],

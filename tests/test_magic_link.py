@@ -32,6 +32,14 @@ class Handler(BaseHTTPRequestHandler):
                 data = {}
             if data.get("password") == "preview-good":
                 self._json(200, {"session": "preview-session", "enabled": True, "authorized": True})
+            elif data.get("password") == "preview-cookie":
+                body = json.dumps({"enabled": True, "authorized": True}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Set-Cookie", "__Host-portal_preview=preview-cookie-session; Path=/; Secure; HttpOnly")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
             else:
                 self._json(401, {"error": "Accesso non riuscito"})
             return
@@ -208,3 +216,18 @@ def test_exchange_sends_preview_session_header():
     assert _exchange(FakeBroker(), credential, "magic-good", preview_session="preview-session") == "access-issued"
     assert calls[0][2]["extra_headers"] == {"X-Portal-Preview": "preview-session"}
     assert _exchange(FakeBroker(), credential, "magic-good") == "access-issued"
+
+
+def test_preview_helper_reads_portal_preview_cookie():
+    import os
+    with server() as endpoint:
+        eng = engagement(endpoint, auth="magic_link", preview_hush_ref="RAGUSAPASS_PREVIEW")
+        process = subprocess.run(
+            [sys.executable, "-I", "-m", "argo.preview_helper"],
+            input=json.dumps({"engagement": eng, "credential": "citizen"}),
+            text=True, capture_output=True, timeout=15,
+            env={**os.environ, "ARGO_PREVIEW_PASSWORD": "preview-cookie"},
+        )
+        assert process.returncode == 0, process.stderr
+        assert process.stdout.strip() == "preview-cookie-session"
+        assert process.stderr == ""
