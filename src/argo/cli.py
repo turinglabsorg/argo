@@ -12,6 +12,7 @@ from argo.config import ConfigError, apply, resolve
 from argo.contracts import Actions, Engagement, Scope
 from argo.controller import run
 from argo.evidence import read_state, redact, verify
+from argo.formal_report import ReportGateError
 from argo.formal_report import generate as generate_formal_report
 from argo.mcp import MCPClient, default_profile, load_profile
 from argo.providers import SETTINGS, load_settings, save_endpoint, save_role
@@ -110,6 +111,11 @@ def main():
     report_parser.add_argument("--format", choices=["md", "pdf", "both"], help="Generate a formal report from the supplied run(s), in chronological order")
     report_parser.add_argument("--output-dir", type=Path, help="Where to write formal-report.md/.pdf (default: last run's directory)")
     report_parser.add_argument("--title", help="Formal report title")
+    report_parser.add_argument(
+        "--override-wording",
+        metavar="REASON",
+        help="Force the export past the wording and coverage gate, recording the reason in the report",
+    )
     args = parser.parse_args()
     try:
         if args.command == "tui" or (args.command is None and sys.stdin.isatty()):
@@ -230,7 +236,11 @@ def main():
             if args.format:
                 formats = ("md", "pdf") if args.format == "both" else (args.format,)
                 output = generate_formal_report(
-                    paths, args.output_dir or paths[-1], formats=formats, title=args.title
+                    paths,
+                    args.output_dir or paths[-1],
+                    formats=formats,
+                    title=args.title,
+                    override=args.override_wording,
                 )
                 output = {"run_ids": args.run_ids, **output}
             else:
@@ -250,7 +260,9 @@ def main():
         return 1 if output.get("status") in {"failed", "cancelled", "incomplete"} else 0
     except Exception as exc:
         message = (
-            str(exc) if isinstance(exc, (FileNotFoundError, RuntimeError, ScopeError, ConfigError)) else type(exc).__name__
+            str(exc)
+            if isinstance(exc, (FileNotFoundError, RuntimeError, ScopeError, ConfigError, ReportGateError))
+            else type(exc).__name__
         )
         print(
             json.dumps(

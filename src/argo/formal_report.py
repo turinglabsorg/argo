@@ -9,6 +9,7 @@ overwrites a ``reproduced``/``refuted``/``inconclusive`` result.
 """
 
 import json
+import re
 import textwrap
 from collections import Counter
 from pathlib import Path
@@ -23,6 +24,110 @@ LABELS = {
     "inconclusive": "Inconclusive",
     "pending": "Pending verification",
 }
+FINDING_TEXT_FIELDS = ("title", "summary", "explanation", "remediation")
+ZERO_DAY = re.compile(r"\bzero[-\s]?day\b|\b0-day\b", re.IGNORECASE)
+PUBLIC_IDENTIFIER = re.compile(
+    r"\b(?:CVE-\d{4}-\d{4,}|GHSA(?:-[0-9a-z]{4}){3,}|ZDI-\d{2}-\d{3,}|VU#\d{4,}|MSRC-\d{5,})\b",
+    re.IGNORECASE,
+)
+ADVISORY_URL = re.compile(
+    r"https?://[^\s)\]>]*\b(?:advisor(?:y|ies)|bulletin|bulletins)\b[^\s)\]>]*",
+    re.IGNORECASE,
+)
+ABSOLUTE_CLAIMS = (
+    re.compile(r"\b(?:100\s*%|100\s*percent)\s*(?:secure|safe|protected|compliant)\b", re.IGNORECASE),
+    re.compile(r"\bfully\s+(?:secure|protected|safe|compliant|hardened|covered)\b", re.IGNORECASE),
+    re.compile(r"\b(?:completely|totally|entirely)\s+(?:secure|safe|compliant|protected)\b", re.IGNORECASE),
+    re.compile(r"\bunexploitable\b", re.IGNORECASE),
+    re.compile(r"\b(?:no|zero)\s+(?:known\s+|remaining\s+|other\s+)?vulnerabilit(?:y|ies)\b", re.IGNORECASE),
+    re.compile(r"\b(?:no|zero)\s+(?:security\s+)?risk\b", re.IGNORECASE),
+    re.compile(r"\b(?:no|nothing)\s+(?:left\s+)?to\s+exploit\b", re.IGNORECASE),
+)
+GAP_KEYWORDS = {
+    "unverified": ("verif", "unresolved", "pending", "not decided", "unevaluated"),
+    "evidence": ("evidence", "screenshot", "proof"),
+    "reviews": ("review", "skipped", "operator"),
+}
+
+
+class ReportGateError(ValueError):
+    def __init__(self, problems):
+        self.problems = list(problems)
+        super().__init__("Formal report refused: " + "; ".join(self.problems))
+
+
+def _finding_texts(finding):
+    texts = []
+    for name in FINDING_TEXT_FIELDS:
+        value = finding.get(name)
+        if value:
+            texts.append((name, str(value)))
+    verification = finding.get("verification") or {}
+    if isinstance(verification, dict) and verification.get("explanation"):
+        texts.append(("verification", str(verification["explanation"])))
+    references = finding.get("references") or finding.get("reference")
+    if isinstance(references, (list, tuple)):
+        joined = " ".join(str(item) for item in references if item)
+    else:
+        joined = str(references or "")
+    if joined.strip():
+        texts.append(("references", joined))
+    return texts
+
+
+def _cites_public_identifier(finding):
+    corpus = " ".join(text for _, text in _finding_texts(finding))
+    return bool(PUBLIC_IDENTIFIER.search(corpus) or ADVISORY_URL.search(corpus))
+
+
+def required_gaps(data):
+    """Coverage limitations the report must print, whatever the run declared."""
+    findings = data.get("findings") or []
+    requirements = []
+    unverified = [f for f in findings if (f.get("verdict") or verdict_of(f)) == "pending"]
+    if unverified:
+        requirements.append(("unverified", f"{len(unverified)} finding(s) were not verified in the supplied runs"))
+    unevidenced = [f for f in findings if not f.get("evidence_ids")]
+    if unevidenced:
+        requirements.append(("evidence", f"{len(unevidenced)} finding(s) cite no evidence"))
+    if "skipped" in str(data.get("reviews") or "").lower():
+        requirements.append(("reviews", "model reviews were skipped by operator choice"))
+    return requirements
+
+
+def check_report(data):
+    """Wording and coverage gate on the data the Markdown and the PDF share."""
+    problems = []
+    for finding in data.get("findings") or []:
+        label = str(finding.get("id") or finding.get("title") or "unknown finding")
+        texts = _finding_texts(finding)
+        if any(ZERO_DAY.search(text) for _, text in texts) and not _cites_public_identifier(finding):
+            problems.append(
+                f"{label}: 'zero-day' without a public identifier (CVE, GHSA, ZDI, VU# or a vendor advisory URL)"
+            )
+        for name, text in texts:
+            for pattern in ABSOLUTE_CLAIMS:
+                match = pattern.search(text)
+                if match:
+                    problems.append(f"{label} ({name}): absolute claim '{match.group(0)}'")
+    declared = " ".join(str(gap) for gap in data.get("coverage_gaps") or []).lower()
+    for kind, message in required_gaps(data):
+        if not declared.strip():
+            problems.append(f"coverage gaps are empty but {message}; the gap list must be printed")
+        elif not any(keyword in declared for keyword in GAP_KEYWORDS[kind]):
+            problems.append(f"coverage gaps do not declare that {message}")
+    return problems
+
+
+def _gate(data, override=None):
+    data = _with_verdicts(data)
+    problems = check_report(data)
+    if not problems:
+        return data
+    reason = str(override or "").strip()
+    if not reason:
+        raise ReportGateError(problems)
+    return {**data, "gate_override": {"reason": reason, "problems": problems}}
 
 
 def verdict_of(finding):
@@ -49,10 +154,13 @@ def merge_reports(reports):
     engagement_id = None
     origins = []
     scans = []
+    reviews = set()
     for report in reports:
         report = clean(report)
         run_ids.append(report.get("run_id"))
         engagement_id = engagement_id or report.get("engagement_id")
+        if report.get("reviews"):
+            reviews.add(str(report["reviews"]))
         web = report.get("web") or {}
         for origin in web.get("origins") or []:
             if origin not in origins:
@@ -93,6 +201,7 @@ def merge_reports(reports):
         "scans": scans,
         "findings": findings,
         "coverage_gaps": sorted({gap for r in reports for gap in (r.get("coverage_gaps") or [])}),
+        "reviews": sorted(reviews),
     }
 
 
@@ -120,8 +229,8 @@ def _with_verdicts(data):
     return normalized
 
 
-def render_markdown(data, title=None):
-    data = _with_verdicts(data)
+def render_markdown(data, title=None, override=None):
+    data = _gate(data, override)
     findings = data.get("findings") or []
     by_verdict, by_severity = _counts(findings)
     lines = [
@@ -191,6 +300,17 @@ def render_markdown(data, title=None):
         lines += ["## Coverage and limitations", ""]
         lines += [f"- {gap}" for gap in data["coverage_gaps"]]
         lines.append("")
+    if data.get("gate_override"):
+        override = data["gate_override"]
+        lines += [
+            "## Export override",
+            "",
+            "The wording and coverage gate refused this report and the export was forced. "
+            f"Reason given: {override['reason']}",
+            "",
+        ]
+        lines += [f"- {problem}" for problem in override["problems"]]
+        lines.append("")
     lines += [
         "## Method note",
         "",
@@ -202,9 +322,9 @@ def render_markdown(data, title=None):
     return "\n".join(lines)
 
 
-def _blocks(data, title):
+def _blocks(data, title, override=None):
     """(level, text) blocks shared by the Markdown and PDF renderers."""
-    data = _with_verdicts(data)
+    data = _gate(data, override)
     findings = data.get("findings") or []
     by_verdict, by_severity = _counts(findings)
     blocks = [
@@ -242,6 +362,11 @@ def _blocks(data, title):
     if data.get("coverage_gaps"):
         blocks.append((1, "Coverage and limitations"))
         blocks += [(0, "- " + gap) for gap in data["coverage_gaps"]]
+    if data.get("gate_override"):
+        forced = data["gate_override"]
+        blocks.append((1, "Export override"))
+        blocks.append((0, "The wording and coverage gate refused this report and the export was forced. Reason given: " + forced["reason"]))
+        blocks += [(0, "- " + problem) for problem in forced["problems"]]
     blocks += [
         (1, "Method note"),
         (0, "Verdicts are derived only from the supplied Argo report.json files; no new scan was run to produce this document."),
@@ -253,13 +378,13 @@ def _pdf_escape(text):
     return text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
 
 
-def render_pdf(data, title=None):
+def render_pdf(data, title=None, override=None):
     """Minimal dependency-free PDF (Helvetica, A4) from the same blocks."""
     data = clean(data)
     pages = []
     lines = []
     y = 780.0
-    for level, text in _blocks(data, title):
+    for level, text in _blocks(data, title, override):
         size = {1: 16, 2: 12}.get(level, 10)
         width = 96 if level == 0 else 100
         wrapped = textwrap.wrap(str(text), width=width) or [""]
@@ -300,20 +425,25 @@ def render_pdf(data, title=None):
     return bytes(out)
 
 
-def generate(run_paths, output_dir, formats=("md",), title=None):
+def generate(run_paths, output_dir, formats=("md",), title=None, override=None):
     reports = [load_report(p) for p in run_paths]
     data = merge_reports(reports)
+    problems = check_report(_with_verdicts(data))
+    if problems and not str(override or "").strip():
+        raise ReportGateError(problems)
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     written = {}
     if "md" in formats:
         path = output_dir / "formal-report.md"
-        path.write_text(render_markdown(data, title=title))
+        path.write_text(render_markdown(data, title=title, override=override))
         written["md"] = str(path)
     if "pdf" in formats:
         path = output_dir / "formal-report.pdf"
-        path.write_bytes(render_pdf(data, title=title))
+        path.write_bytes(render_pdf(data, title=title, override=override))
         written["pdf"] = str(path)
+    if problems:
+        written["gate_override"] = problems
     written["findings"] = len(data["findings"])
     written["engagement_id"] = data["engagement_id"]
     return written
