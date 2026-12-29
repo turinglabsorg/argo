@@ -540,8 +540,8 @@ def run_agent(
         provider_usage_events.append(store.add("provider_usage", details))
         usage_records.append(details)
 
-    def model_options(profile, operation):
-        return {"profile": profile, "session_id": f"argo-{store.run_id}-{operation}", "on_usage": lambda usage: provider_usage(operation, usage)}
+    def model_options(operation):
+        return {"session_id": f"argo-{store.run_id}-{operation}", "on_usage": lambda usage: provider_usage(operation, usage)}
 
     def record_tool(action, result, step, verification_invalidated=None):
         nonlocal findings
@@ -748,7 +748,7 @@ def run_agent(
                 ]
                 closing = {"role": "user", "content": "Continue with the next action from the latest result. Do not repeat completed work.\nController status:\n" + json.dumps(context)}
                 try:
-                    messages = conversation.prepare(opening, closing, lambda messages, schema: structured(coordinator, messages, schema, check, tokens=min(SUMMARY_TOKENS, limits.context_window // 4), on_retry=lambda event: provider_retry("auto-compact", event), resample=True, **model_options(coordinator, "auto-compact")), check, compact_progress)
+                    messages = conversation.prepare(opening, closing, lambda messages, schema: structured(coordinator, messages, schema, check, tokens=min(SUMMARY_TOKENS, limits.context_window // 4), on_retry=lambda event: provider_retry("auto-compact", event), resample=True, **model_options("auto-compact")), check, compact_progress)
                 except (ValueError, ProviderHTTPError, ProviderTransientError, ProviderRetryExhausted, httpx.HTTPError, OSError) as exc:
                     # Conversation.prepare deliberately leaves history intact and raises. The turns it could
                     # not summarize are saved evidence, so drop them without a summary and keep reviewing;
@@ -770,7 +770,7 @@ def run_agent(
                 progress("coordination", context={"estimated_input_tokens": estimate_tokens(messages), "context_window": limits.context_window, "compactions": conversation.compactions})
                 action, name, arguments, recovery = None, None, {}, {}
                 try:
-                    decision = structured(coordinator, messages, schema, check, tokens=None, on_retry=lambda event: provider_retry("coordination", event), **model_options(coordinator, "coordination"))
+                    decision = structured(coordinator, messages, schema, check, tokens=None, on_retry=lambda event: provider_retry("coordination", event), **model_options("coordination"))
                     Draft202012Validator(schema).validate(decision)
                     name, arguments = decision["action"], decision["parameters"]
                     Draft202012Validator(catalog[name]).validate(arguments)
@@ -907,7 +907,7 @@ def run_agent(
                             content = current[path]
                             if path not in context and coder_fits({**context, path: content}):
                                 context[path] = content
-                        values = edit(arguments["instruction"], paths, context, check, task=task, feedback=feedback, on_retry=lambda event: provider_retry("coding", event), validate_code=lambda values: workspace.call("validate_code", files=values) if any(path.endswith((".cjs", ".mjs")) for path in values) else None, **model_options(coder_profile, "coding"))
+                        values = edit(arguments["instruction"], paths, context, check, task=task, feedback=feedback, profile=coder_profile, on_retry=lambda event: provider_retry("coding", event), validate_code=lambda values: workspace.call("validate_code", files=values) if any(path.endswith((".cjs", ".mjs")) for path in values) else None, **model_options("coding"))
                         result = workspace.call("write", files=values, expected={path: current.get(path) for path in values})
                         final_files = snapshot()
                         result["diff"] = "\n".join(

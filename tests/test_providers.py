@@ -250,7 +250,9 @@ def responses():
 @pytest.mark.live
 @pytest.mark.parametrize("protocol", ["openai", "anthropic"])
 def test_agent_uses_selected_endpoint_and_changes_real_project(tmp_path, monkeypatch, protocol):
-    monkeypatch.setattr("argo.agent.ready", lambda: pytest.fail("Remote coding must not require local models"))
+    import argo.agent
+
+    assert not hasattr(argo.agent, "ready"), "A local model readiness gate must not come back"
     project = tmp_path / "project"
     project.mkdir()
     (project / "app.py").write_text("def add(a, b):\n    return a - b\n")
