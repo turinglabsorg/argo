@@ -509,6 +509,8 @@ def test_live_nuclei_scan_exits_only_through_broker(tmp_path):
         assert not any(item["path"].endswith("/logout") for item in result["findings"])
         stored = read_evidence(session.store.path, result["evidence_id"])
         assert stored["data"]["image"].endswith("@sha256:d76713284ad05000fe3450beb63e3eb57f082d25756b6c9ca451e6d9bd7543fc")
+        assert stored["data"]["denied_requests"] >= 1 and stored["data"]["truncated_denials"] is False
+        assert any(item["target"].endswith("/logout") for item in stored["data"]["denials"]), stored["data"]["denials"]
 
 
 @pytest.mark.live
@@ -695,3 +697,112 @@ def test_scan_web_rejects_subset_for_zap_and_reports_timeout(tmp_path, monkeypat
         assert result["status"] == "failed" and result["findings"] == []
         assert any("tool deadline" in gap and "exit 2" in gap for gap in result["gaps"])
         assert any("limited to curated templates under http" in gap for gap in result["gaps"])
+
+
+def test_broker_denial_report_keeps_redacted_routes_with_their_reason():
+    from argo import webscanners
+
+    proxy = BrokerProxy(HTTPBroker(engage("http://127.0.0.1:1")))
+    proxy.record_denial("GET", "http://127.0.0.1:1/a", "Noncanonical request path")
+    proxy.record_denial("GET", "http://127.0.0.1:1/a", "Noncanonical request path")
+    proxy.record_denial("POST", "http://127.0.0.1:1/b", "Noncanonical request path")
+    proxy.record_denial("CONNECT", "example.com:443", "HTTPS origin is outside the authorized scope")
+    proxy.record_denial("GET", "http://127.0.0.1:1/c?token=secret-value", "Request rejected")
+    denials, denied = proxy.denial_report()
+    assert denied == 5 and len(denials) == 5
+    assert all(set(item) == {"method", "target", "reason"} for item in denials)
+    assert not any("secret-value" in item["target"] for item in denials)
+    gap = webscanners._denial_gap("nuclei", denied, denials)
+    assert "5 scanner request(s) refused by the broker" in gap
+    assert '2 target(s): "Noncanonical request path"' in gap
+    assert '1 target(s): "HTTPS origin is outside the authorized scope"' in gap
+    assert "refused routes were not tested" in gap
+    assert "lower bounds" not in gap
+
+
+def test_denial_gap_flags_a_truncated_refusal_list():
+    from argo import webproxy, webscanners
+
+    proxy = BrokerProxy(HTTPBroker(engage("http://127.0.0.1:1")))
+    for index in range(60):
+        proxy.record_denial("GET", f"http://127.0.0.1:1/p{index}", "Noncanonical request path")
+    denials, denied = proxy.denial_report()
+    assert denied == 60 and len(denials) == webproxy.MAX_DENIALS
+    gap = webscanners._denial_gap("nuclei", denied, denials)
+    assert "60 scanner request(s) refused by the broker" in gap
+    assert f"keeps the first {webproxy.MAX_DENIALS} of 60" in gap
+    assert "lower bounds" in gap
+
+
+def test_denial_gap_bounds_the_listed_reasons():
+    from argo import webscanners
+
+    denials = [
+        {"method": "GET", "target": f"/p{index}", "reason": f"reason {index}"} for index in range(9)
+    ]
+    gap = webscanners._denial_gap("zap", 12, denials)
+    assert gap.count(': "reason ') == webscanners.DENIAL_REASONS_LISTED
+    assert "4 more reason(s) covering 4 target(s)" in gap
+
+
+def test_web_scan_evidence_carries_the_refused_routes(tmp_path):
+    from argo import webscanners
+
+    store = EvidenceStore(tmp_path / "state", "web-scanners", "a" * 64, 60)
+    broker = HTTPBroker(engage("http://127.0.0.1:1"))
+    denials = [
+        {"method": "GET", "target": "http://127.0.0.1:1/logout", "reason": "Path is excluded by the engagement"},
+        {"method": "POST", "target": "http://127.0.0.1:1/", "reason": "HTTP method is not permitted by the engagement"},
+    ]
+    result = webscanners._finish(
+        store, "nuclei", "http://127.0.0.1:1", "scanner@sha256:" + "b" * 64, "completed", None, [],
+        [], [], broker, 0, len(denials), denials,
+    )
+    stored = read_evidence(store.path, result["evidence_id"])["data"]
+    assert stored["denied_requests"] == 2
+    assert stored["denials"] == denials
+    assert stored["truncated_denials"] is False
+    truncated = webscanners._finish(
+        store, "zap", "http://127.0.0.1:1", "scanner@sha256:" + "b" * 64, "failed", None, [],
+        [], [], broker, 0, 60, denials,
+    )
+    stored = read_evidence(store.path, truncated["evidence_id"])["data"]
+    assert stored["truncated_denials"] is True
+    assert stored["denied_requests"] == 60 and len(stored["denials"]) == 2
+
+
+def test_running_proxy_denials_reach_the_web_scan_evidence(tmp_path):
+    from argo import webscanners
+
+    with target() as endpoint:
+        session = make_session(tmp_path, endpoint)
+        broker = HTTPBroker(session.engagement)
+        proxy = BrokerProxy(broker).start()
+        try:
+            for method, url in (
+                ("GET", endpoint + "/deep"),
+                ("GET", endpoint + "/logout"),
+                ("POST", endpoint + "/"),
+                ("CONNECT", "example.com:443"),
+            ):
+                connection = http.client.HTTPConnection(proxy.host, proxy.port, timeout=10)
+                connection.request(method, url)
+                connection.getresponse().read()
+                connection.close()
+            denials, denied = proxy.denial_report()
+            assert denied == 3 and len(denials) == 3
+            gaps = [webscanners._denial_gap("zap", denied, denials)]
+            result = webscanners._finish(
+                session.store, "zap", endpoint + "/", "scanner@sha256:" + "b" * 64, "completed", None,
+                gaps, [], [], broker, 0, denied, denials,
+            )
+            stored = read_evidence(session.store.path, result["evidence_id"])["data"]
+        finally:
+            proxy.stop()
+    assert stored["denied_requests"] == 3 and stored["truncated_denials"] is False
+    refused_targets = {item["target"] for item in stored["denials"]}
+    assert any(item.endswith("/logout") for item in refused_targets)
+    assert "example.com:443" in refused_targets
+    reasons = {item["reason"] for item in stored["denials"]}
+    assert len(reasons) == 3
+    assert "3 target(s):" not in gaps[0] and gaps[0].count('target(s): "') == 3

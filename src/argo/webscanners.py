@@ -546,7 +546,7 @@ def scan_web(tool, session, url, docker="docker", templates=None, template_manif
 
     gaps, findings, records, template_info = [], [], [], None
     status = "failed"
-    denied, proxy = 0, None
+    denied, denials, proxy = 0, [], None
     before = broker.requests
     try:
         images = _runtime()
@@ -557,7 +557,7 @@ def scan_web(tool, session, url, docker="docker", templates=None, template_manif
                 template_info = verify_templates(template_manifest, templates_dir, subset=subset)
             except (OSError, ValueError) as exc:
                 gaps.append(f"nuclei: curated templates unavailable ({redact(str(exc))[:200]}); scan did not run")
-                return _finish(store, tool, target, image, "unavailable", template_info, gaps, findings, records, broker, before, denied)
+                return _finish(store, tool, target, image, "unavailable", template_info, gaps, findings, records, broker, before, denied, denials)
             if subset is not None:
                 gaps.append(
                     f"nuclei: scan limited to curated templates under {subset};"
@@ -567,12 +567,12 @@ def scan_web(tool, session, url, docker="docker", templates=None, template_manif
             templates_dir = None
         if shutil.which(docker) is None:
             gaps.append(f"{tool}: Docker is unavailable; scan did not run")
-            return _finish(store, tool, target, image, "unavailable", template_info, gaps, findings, records, broker, before, denied)
+            return _finish(store, tool, target, image, "unavailable", template_info, gaps, findings, records, broker, before, denied, denials)
         timeout_seconds = engagement.limits.max_tool_seconds
         remaining = broker.deadline - time.monotonic()
         if remaining <= 1:
             gaps.append(f"{tool}: broker deadline exhausted before scan; scan did not run")
-            return _finish(store, tool, target, image, "unavailable", template_info, gaps, findings, records, broker, before, denied)
+            return _finish(store, tool, target, image, "unavailable", template_info, gaps, findings, records, broker, before, denied, denials)
         timeout_seconds = max(1, min(timeout_seconds, int(remaining)))
         network_name = "argo-scan-" + uuid.uuid4().hex[:12]
         output_directory = tempfile.mkdtemp(prefix="argo-webscan-")
@@ -589,7 +589,7 @@ def scan_web(tool, session, url, docker="docker", templates=None, template_manif
             network_created = code == 0
             if code:
                 gaps.append(f"{tool}: scanner network unavailable ({_reason(err or out)}); scan did not run")
-                return _finish(store, tool, target, image, "unavailable", template_info, gaps, findings, records, broker, before, denied)
+                return _finish(store, tool, target, image, "unavailable", template_info, gaps, findings, records, broker, before, denied, denials)
             code, out, err = _exec(
                 [docker, "network", "inspect", network_name, "--format", "{{(index .IPAM.Config 0).Gateway}}"], 30
             )
@@ -598,7 +598,7 @@ def scan_web(tool, session, url, docker="docker", templates=None, template_manif
                 ipaddress.ip_address(gateway)
             except ValueError:
                 gaps.append(f"{tool}: scanner gateway address unavailable; scan did not run")
-                return _finish(store, tool, target, image, "unavailable", template_info, gaps, findings, records, broker, before, denied)
+                return _finish(store, tool, target, image, "unavailable", template_info, gaps, findings, records, broker, before, denied, denials)
             proxy, relay_needed = _start_proxy(broker, gateway, docker)
             if relay_needed:
                 relay_container = "argo-relay-" + uuid.uuid4().hex[:12]
@@ -609,7 +609,7 @@ def scan_web(tool, session, url, docker="docker", templates=None, template_manif
                     gaps.append(f"{tool}: broker relay unavailable ({failure}); scan did not run")
                     return _finish(
                         store, tool, target, image, "unavailable", template_info, gaps, findings,
-                        records, broker, before, denied,
+                        records, broker, before, denied, denials,
                     )
                 proxy_host, proxy_port = relay_address, RELAY_PORT
             else:
@@ -624,7 +624,7 @@ def scan_web(tool, session, url, docker="docker", templates=None, template_manif
                     )
                     return _finish(
                         store, tool, target, image, "unavailable", template_info, gaps, findings,
-                        records, broker, before, denied,
+                        records, broker, before, denied, denials,
                     )
             arguments = _docker_arguments(
                 docker, tool, image, container, network_name, timeout_seconds, target,
@@ -647,7 +647,7 @@ def scan_web(tool, session, url, docker="docker", templates=None, template_manif
             except (OSError, ValueError) as exc:
                 gaps.append(f"{tool}: scanner failed ({redact(str(exc))[:200]})")
                 exit_code, stdout, stderr = None, "", ""
-            denied = proxy.denied_count
+            denials, denied = proxy.denial_report()
             if exit_code is None:
                 status = "failed"
             elif tool == "nuclei":
@@ -718,11 +718,7 @@ def scan_web(tool, session, url, docker="docker", templates=None, template_manif
                         )
                         status = "failed"
             if denied:
-                first = proxy.denied[0]["reason"] if proxy.denied else ""
-                gaps.append(
-                    f"{tool}: {denied} scanner request(s) refused by the broker, first: {first};"
-                    " refused routes were not tested"
-                )
+                gaps.append(_denial_gap(tool, denied, denials))
             if status == "completed" and broker.requests == before:
                 gaps.append(f"{tool}: scanner completed without any brokered request; output is not trusted")
                 status = "failed"
@@ -754,11 +750,39 @@ def scan_web(tool, session, url, docker="docker", templates=None, template_manif
         gaps.append(f"{tool}: scanner cleanup exceeded its deadline")
         status = "failed"
     return _finish(
-        store, tool, target, image, status, template_info, gaps, findings, records, broker, before, denied
+        store, tool, target, image, status, template_info, gaps, findings, records, broker, before, denied, denials
     )
 
 
-def _finish(store, tool, target, image, status, templates, gaps, findings, records, broker, before, denied):
+DENIAL_REASONS_LISTED = 5
+
+
+def _denial_gap(tool, denied, denials):
+    grouped = {}
+    for item in denials:
+        grouped.setdefault(str(item.get("reason", "")), set()).add(str(item.get("target", "")))
+    ordered = sorted(grouped.items(), key=lambda pair: (-len(pair[1]), pair[0]))
+    listed = ordered[:DENIAL_REASONS_LISTED]
+    detail = "; ".join(f'{len(targets)} target(s): "{reason}"' for reason, targets in listed)
+    if len(ordered) > len(listed):
+        hidden = sum(len(targets) for _, targets in ordered[len(listed):])
+        detail += (
+            f"; {len(ordered) - len(listed)} more reason(s) covering {hidden} target(s),"
+            " see the refusal list in evidence"
+        )
+    gap = f"{tool}: {denied} scanner request(s) refused by the broker ({detail}); refused routes were not tested"
+    if denied > len(denials):
+        gap += (
+            f"; the refusal list in evidence keeps the first {len(denials)} of {denied},"
+            " so these target counts are lower bounds"
+        )
+    return gap
+
+
+def _finish(
+    store, tool, target, image, status, templates, gaps, findings, records, broker, before,
+    denied, denials,
+):
     stored_records = records[:MAX_RECORDS]
     evidence = store.add(
         "web_scan",
@@ -772,6 +796,8 @@ def _finish(store, tool, target, image, status, templates, gaps, findings, recor
             "requests_used": broker.requests,
             "scan_requests": broker.requests - before,
             "denied_requests": denied,
+            "denials": list(denials),
+            "truncated_denials": denied > len(denials),
             "truncated_records": len(records) > MAX_RECORDS,
             "records": stored_records,
         },
