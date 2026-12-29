@@ -19,6 +19,7 @@ import httpx
 from jsonschema import ValidationError
 
 import argo.finding_review as finding_review
+import argo.webretest as webretest
 from argo.agent_models import review_error, review_response
 from argo.context_budget import estimate_tokens
 from argo.evidence import clean, read_evidence
@@ -105,6 +106,7 @@ TOOLS = {
         "interpretation": {"enum": ["reproduced", "refuted", "fixed", "inconclusive"]},
         "explanation": TEXT,
     }),
+    "findings.web_retest": contract({"finding_id": IDENTITY}),
 }
 
 GUIDANCE = """
@@ -120,11 +122,19 @@ probes (header assertions only see the broker's recorded security headers such a
 strict-transport-security and cache-control, so header findings are confirmed or refuted by the response
 headers the probe observed). Probes leave through the engagement broker, consume its
 request budget and are recorded as evidence; never include secrets or credentials in a URL.
-Inspect the observed statuses and fields, then call findings.web_verdict with the exact latest
+A declared string must be inside the 8 KiB window the probe records: a quote that cannot be
+recorded there is refused when the finding is tested, so shorten it or probe a smaller response.
+Inspect the observed statuses and fields, then call findings.web_retest with the same finding_id. The
+retest needs no arguments: lane 1 replays the recorded proof and baseline exchanges three times and
+confirms only when the expected string returns in every fresh proof response and in no fresh baseline
+response; without a verbatim string, lane 2 asks a separate isolated session that sees only the recorded
+exchanges. A failed replay never refutes the finding: it falls back to the reviewer gate.
+Then call findings.web_verdict with the exact latest
 test evidence ID and the interpretation the probes support: reproduced (controls passed, regression
 failed), refuted (controls and regression passed), fixed (the original reproduction probes, unchanged,
 now all pass) or inconclusive. Conclusive verdicts require bound reviewer approval, exactly like source
-findings. Original reproduction probes are locked for retesting a fix. Defer only for an observed
+findings. Original reproduction probes are locked for retesting a fix. Reports separate a finding confirmed by
+clean-room replay from one only the reviewer confirmed. Defer only for an observed
 blocker with evidence. Pending web findings block finish; resolve each one.
 """
 
@@ -301,6 +311,13 @@ def run_web_probes(session, item, arguments):
         } if response and asserted else {}
         failed_headers = header_failures(probe, response["headers"]) if response else []
         failed_body = body_failures(probe, response.get("body")) if response else []
+        outside = webretest.unverifiable_strings(probe, response)
+        if outside:
+            raise ValueError(
+                "Declared string cannot be inside the recorded 8 KiB body window (truncated at "
+                + str(response["body_bytes"]) + " bytes): " + ", ".join(outside)
+                + ". Shorten the quote or probe a response that fits the window"
+            )
         observation = {
             "finding_id": item["id"], "case": role, "probe": probe, "status": status,
             "observed": status_class(status) if status is not None else None,
@@ -334,8 +351,54 @@ def run_web_probes(session, item, arguments):
         "cases": cases,
         "budget_used": session.broker.requests,
         "scope": "Controller-executed probes through the engagement broker; the target may change between runs and deployment is not attested.",
-        "next_step": "Inspect the probe outcomes, then call findings.web_verdict with the exact test evidence ID.",
+        "next_step": "Inspect the probe outcomes, run findings.web_retest, then call findings.web_verdict with the exact test evidence ID.",
     }
+
+
+def run_web_retest(session, item, arguments):
+    """Re-check a recorded web finding without letting its author reword the check."""
+    engagement = session.engagement
+    check_authorization(engagement)
+    if not engagement.actions.web_validate:
+        raise ScopeError("Active web validation is not enabled by the engagement")
+    if not is_web_finding(item):
+        raise ValueError("findings.web_retest applies only to web findings")
+    verification = item.get("verification") or {}
+    identity = verification.get("test_evidence_id")
+    if not identity or state(item) == "stale":
+        raise ValueError("Retest needs this finding's latest unchanged findings.web_test evidence")
+    recorded = read_evidence(session.store.path, identity)["data"]["result"]
+    if recorded.get("finding_id") != item["id"]:
+        raise ValueError("Probe evidence belongs to a different finding")
+    session.broker.deadline = time.monotonic() + engagement.limits.max_tool_seconds
+    replay = webretest.replay(session, item, recorded, fetch)
+    isolated = {"lane": "isolated_model", "applicable": False,
+                "reason": "not needed: the deterministic replay applies to this finding"}
+    if not replay.get("applicable"):
+        isolated = webretest.isolated(session, recorded, session.store.path)
+    elif not replay.get("passed"):
+        isolated = {"lane": "isolated_model", "applicable": False,
+                    "reason": "the deterministic replay did not pass; the finding falls back to the reviewer gate"}
+    return {
+        "finding_id": item["id"],
+        "replay": replay,
+        "isolated": isolated,
+        "confirmation": "clean_room_replay" if replay.get("passed") else "reviewer_only",
+        "note": "A retest never refutes: it can only confirm or return the finding to the reviewer gate.",
+    }
+
+
+def apply_web_retest(item, result, evidence_id):
+    old = item.get("verification") or {}
+    replay = {key: value for key, value in (result.get("replay") or {}).items() if key != "evidence_ids"}
+    entry = {"evidence_id": evidence_id, "replay": replay,
+             "isolated": dict(result.get("isolated") or {}), "confirmation": result.get("confirmation")}
+    old["retests"] = [*(old.get("retests") or []), entry]
+    old["evidence_ids"] = list(dict.fromkeys([
+        *old.get("evidence_ids", []), evidence_id, *((result.get("replay") or {}).get("evidence_ids") or []),
+    ]))
+    item["verification"] = old
+    item["evidence_ids"] = list(dict.fromkeys([*item.get("evidence_ids", []), *old["evidence_ids"]]))
 
 
 def web_verdict(item, arguments, result):

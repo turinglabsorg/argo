@@ -94,9 +94,11 @@ from argo.webrepro import (
 )
 from argo.webrepro import (
     apply_web_result,
+    apply_web_retest,
     ensure_web_review,
     is_web_finding,
     run_web_probes,
+    run_web_retest,
     web_verdict,
     web_verdict_guidance,
 )
@@ -581,9 +583,11 @@ def run_agent(
             apply_result(selected_finding(findings, result["finding_id"]), name, result, identity)
         if name in {"findings.web_test", "findings.web_verdict"}:
             apply_web_result(selected_finding(findings, result["finding_id"]), name, result, identity)
+        if name == "findings.web_retest":
+            apply_web_retest(selected_finding(findings, result["finding_id"]), result, identity)
         if name in {"findings.test", "findings.web_test"}:
             finding_test_results[identity] = result
-        if additional or result.get("cve_assessments") or result.get("finding_review") or name in {"findings.test", "findings.verdict", "findings.defer", "findings.web_test", "findings.web_verdict"}:
+        if additional or result.get("cve_assessments") or result.get("finding_review") or name in {"findings.test", "findings.verdict", "findings.defer", "findings.web_test", "findings.web_verdict", "findings.web_retest"}:
             store.set("finding_count", len(findings))
             progress("findings", findings=findings)
         events.append({"tool": name, "evidence_id": identity, "exit_code": result.get("exit_code"), "model": result.get("model"), "status": result.get("status", "complete"), "test_hashes": result.get("test_hashes")})
@@ -623,7 +627,7 @@ def run_agent(
             phase_tools = {
                 "matrix": {"web.matrix", "web.request", "web.crawl", "findings.list", "finish"},
                 "scan": {"web.nuclei", "web.zap", "web.request", "web.crawl", "findings.list", "finish"},
-                "verify": {"findings.web_test", "findings.web_verdict", "findings.list", "findings.defer", "finish"},
+                "verify": {"findings.web_test", "findings.web_retest", "findings.web_verdict", "findings.list", "findings.defer", "finish"},
             }[phase]
             catalog = {name: schema for name, schema in catalog.items() if name in phase_tools or not name.startswith(("web.", "findings."))}
             gaps.append(f"Phase {phase}: only this block runs in this 30-minute budget; findings stay pending for the verify phase.")
@@ -812,7 +816,7 @@ def run_agent(
                             progress("findings", findings=findings)
                         pending = [item["id"] for item in findings if state(item) not in RESOLVED]
                         if pending and phase == "all":
-                            raise ValueError("Verify every finding before finishing. Create regression/control tests, run findings.test and findings.verdict; record actual blockers with findings.defer." + (" Web findings use findings.web_test and findings.web_verdict." if any(is_web_finding(item) for item in findings if item["id"] in pending) else ""))
+                            raise ValueError("Verify every finding before finishing. Create regression/control tests, run findings.test and findings.verdict; record actual blockers with findings.defer." + (" Web findings use findings.web_test, findings.web_retest and findings.web_verdict." if any(is_web_finding(item) for item in findings if item["id"] in pending) else ""))
                         if phase == "all" and not skip_reviews and missing_reviews(findings):
                             raise ValueError("Conclusive findings require the reviewer's bound finding assessment and verified fixes also require its fix assessment. Call findings.verdict to obtain the mandatory review.")
                         changed = {path for path in seed.keys() | final_files.keys() if seed.get(path) != final_files.get(path)}
@@ -1021,6 +1025,11 @@ def run_agent(
                         if verify_limit is not None and item["id"] not in verify_active:
                             raise ValueError("This verify block processes only these findings: " + ", ".join(verify_active) + ". Leave the rest pending for a later block.")
                         result = run_web_probes(web_session, item, arguments)
+                    elif name == "findings.web_retest" and web_session is not None:
+                        item = selected_finding(findings, arguments["finding_id"])
+                        if verify_limit is not None and item["id"] not in verify_active:
+                            raise ValueError("This verify block processes only these findings: " + ", ".join(verify_active) + ". Leave the rest pending for a later block.")
+                        result = run_web_retest(web_session, item, arguments)
                     elif name == "findings.web_verdict" and web_session is not None:
                         if audit_only and arguments["interpretation"] == "fixed":
                             raise ValueError("Audit-only runs cannot record verified fixes. Use reproduced, refuted, inconclusive, or findings.defer.")

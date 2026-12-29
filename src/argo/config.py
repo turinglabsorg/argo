@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from argo.finding_review import select_reviewer
 from argo.inference import loopback_endpoint
 from argo.providers import SETTINGS, SPECIALIST_NAME, load_settings
+from argo.webretest import select_retester
 
 PROJECT_CONFIG = Path(".argo") / "configs.json"
 MAX_CONFIG_BYTES = 16000
@@ -158,4 +159,5 @@ def resolve(project=None, path=SETTINGS):
 
 def apply(resolved):
     select_reviewer(resolved.reviewer)
+    select_retester(resolved.specialists.get("retester"))
     return resolved

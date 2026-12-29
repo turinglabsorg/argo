@@ -1,6 +1,7 @@
 import html
 import json
 
+from argo.confirmation import confirmation_of, describe
 from argo.evidence import clean, write_private
 
 
@@ -42,6 +43,9 @@ def render(path, data):
         ]
         if item.get("validation"):
             lines += [f"Validation: {text(item['validation'])}", ""]
+        if confirmation_of(item):
+            lines += [f"Confirmation: {text(confirmation_of(item))}"
+                      + (f" ({text(describe(item))})" if describe(item) else ""), ""]
     if data.get("analysis"):
         lines += ["## Local model analysis", ""]
         for analysis in data["analysis"]:

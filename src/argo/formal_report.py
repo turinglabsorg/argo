@@ -14,9 +14,12 @@ import textwrap
 from collections import Counter
 from pathlib import Path
 
+from argo.confirmation import CLEAN, REVIEWER, confirmation_of, describe
+from argo.confirmation import LABELS as CONFIRMATION_LABELS
 from argo.evidence import clean
 
 TERMINAL = ("reproduced", "refuted", "inconclusive")
+CONFIRMED_VERDICTS = ("reproduced", "fixed")
 ORDER = ("reproduced", "refuted", "inconclusive", "pending")
 LABELS = {
     "reproduced": "Confirmed (reproduced)",
@@ -257,6 +260,15 @@ def render_markdown(data, title=None, override=None):
         "decided with the evidence the probes expose. Pending findings were "
         "not verified in the supplied runs.",
         "",
+    ]
+    confirmed_by = Counter(confirmation_of(f) for f in findings if f["verdict"] in CONFIRMED_VERDICTS)
+    if any(confirmed_by.get(kind) for kind in (CLEAN, REVIEWER)):
+        lines += [
+            f"Confirmation: {confirmed_by.get(CLEAN, 0)} confirmed by clean-room replay, "
+            f"{confirmed_by.get(REVIEWER, 0)} by reviewer assessment only.",
+            "",
+        ]
+    lines += [
         "## Findings",
         "",
         "| # | Severity | Verdict | Title | Asset |",
@@ -294,6 +306,11 @@ def render_markdown(data, title=None, override=None):
                 lines += [f"**Verification:** {verification['explanation']}", ""]
             if finding.get("remediation"):
                 lines += [f"**Remediation:** {finding['remediation']}", ""]
+            confirmation = confirmation_of(finding)
+            if confirmation:
+                detail = describe(finding)
+                lines += [f"**Confirmation:** {CONFIRMATION_LABELS[confirmation]}"
+                          + (f" — {detail}" if detail else ""), ""]
             if finding.get("evidence_ids"):
                 lines += ["**Evidence:** " + ", ".join(f"`{e[:12]}`" for e in finding["evidence_ids"]), ""]
     if data.get("coverage_gaps"):
