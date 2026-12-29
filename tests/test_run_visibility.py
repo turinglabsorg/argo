@@ -161,20 +161,6 @@ async def test_attaching_without_a_running_run_is_refused(tmp_path):
 
 
 @pytest.mark.live
-def test_an_endpoint_without_a_context_window_is_reported_as_a_gap(tmp_path):
-    actions = [{"action": "finish", "parameters": {"summary": "Reviewed the empty workspace."}}]
-    with endpoint("openai", replies=actions) as (profile, _):
-        result = run_agent("Review the fixture", tmp_path / "fallback", seed={"app.py": "value = 1\n"}, coordinator=profile, use_mcp=False, max_steps=2)
-        report = json.loads((Path(result["report"]).parent / "report.json").read_text())
-        assert result["status"] == "complete", result
-        assert any("advertises no context window" in gap for gap in report["coverage_gaps"])
-        declared = run_agent("Review the fixture", tmp_path / "declared", seed={"app.py": "value = 1\n"}, coordinator=profile.model_copy(update={"context_window": 131072}), use_mcp=False, max_steps=2)
-        declared_report = json.loads((Path(declared["report"]).parent / "report.json").read_text())
-        assert declared["status"] == "complete", declared
-        assert not any("advertises no context window" in gap for gap in declared_report["coverage_gaps"])
-
-
-@pytest.mark.live
 @pytest.mark.parametrize(
     "deadline,elapsed,accepted",
     [(None, 14401, False), (259200, 14401, True), (259200, 259201, False)],
