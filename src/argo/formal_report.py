@@ -360,7 +360,7 @@ def render_markdown(data, title=None, override=None):
                 lines += [f"**Verification:** {plain(verification['explanation'])}", ""]
             if finding.get("remediation"):
                 lines += [f"**Remediation:** {plain(finding['remediation'])}", ""]
-            confirmation = confirmation_of(finding)
+            confirmation = confirmation_of(finding) if verdict in CONFIRMED_VERDICTS else None
             if confirmation:
                 detail = describe(finding)
                 lines += [
@@ -447,6 +447,17 @@ def _blocks(data, title, override=None):
                 blocks.append((0, "Verification: " + plain(verification["explanation"])))
             if finding.get("remediation"):
                 blocks.append((0, "Remediation: " + plain(finding["remediation"])))
+            confirmation = confirmation_of(finding) if verdict in CONFIRMED_VERDICTS else None
+            if confirmation:
+                detail = describe(finding)
+                blocks.append(
+                    (
+                        0,
+                        "Confirmation: "
+                        + CONFIRMATION_LABELS[confirmation]
+                        + (f" - {detail}" if detail else ""),
+                    )
+                )
             if finding.get("evidence_ids"):
                 blocks.append((0, "Evidence: " + ", ".join(e[:12] for e in finding["evidence_ids"])))
     if data.get("coverage_gaps"):

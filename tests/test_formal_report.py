@@ -180,3 +180,23 @@ def test_scanner_html_prose_is_printed_as_text():
     assert "Header is permissive. ZAP 10055." in md
     assert "**Remediation:** Set an allowlist." in md
     assert b"<p>" not in pdf
+
+
+def test_confirmation_line_only_belongs_to_confirmed_findings():
+    confirmed = _finding(
+        "reproduced",
+        verification={
+            "state": "reproduced",
+            "explanation": "Probe evidence.",
+            "reviews": [{"status": "complete", "decision": "agree", "proposed_verdict": "reproduced"}],
+        },
+    )
+    refuted = _finding(
+        "refuted", id="def", verification={"state": "refuted", "explanation": "Not reproduced."}
+    )
+    md = render_markdown(_report("m" * 32, [confirmed, refuted]))
+    confirmed_block, refuted_block = md.split("## Refuted (1)")
+    assert "**Confirmation:** Confirmed by reviewer only" in confirmed_block
+    assert "Confirmation" not in refuted_block
+    pdf = render_pdf(_report("m" * 32, [confirmed, refuted]))
+    assert b"Confirmation: Confirmed by reviewer only" in pdf
