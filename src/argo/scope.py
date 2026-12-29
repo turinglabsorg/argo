@@ -60,8 +60,15 @@ def normalize(engagement: Engagement) -> Engagement:
             raise ScopeError("Excluded routes must be canonical absolute paths")
     if result.scope.http_methods != list(dict.fromkeys(result.scope.http_methods)):
         raise ScopeError("Duplicate HTTP methods")
-    if any(m not in {"GET", "HEAD", "OPTIONS"} for m in result.scope.http_methods):
-        raise ScopeError("This release supports read-only HTTP methods only")
+    write_methods = [m for m in result.scope.http_methods if m in {"POST", "PUT", "PATCH"}]
+    if any(m not in {"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH"} for m in result.scope.http_methods):
+        raise ScopeError("DELETE and other destructive HTTP methods are never supported")
+    if write_methods and not result.scope.active_non_destructive:
+        raise ScopeError("Write HTTP methods require scope.active_non_destructive=true")
+    if write_methods and not result.actions.web_validate:
+        raise ScopeError("Write HTTP methods require web validation")
+    if write_methods and not result.credential_refs:
+        raise ScopeError("Write HTTP methods require at least one test credential_ref bound to an origin")
     if result.actions.local_audit and not result.scope.repositories:
         raise ScopeError("Local audit requires an explicit repository")
     if (result.actions.web_observe or result.actions.web_validate) and not result.scope.web_origins:
@@ -95,6 +102,14 @@ def normalize(engagement: Engagement) -> Engagement:
                 raise ScopeError("Matrix origin must be in the authorized web scope")
             if item.method not in result.scope.http_methods:
                 raise ScopeError("Matrix method is not permitted by the engagement")
+            if item.method in {"POST", "PUT", "PATCH"}:
+                import json as _json
+                try:
+                    parsed_body = _json.loads(item.body or "")
+                except Exception:
+                    raise ScopeError("Matrix write rows require a JSON body") from None
+                if not isinstance(parsed_body, (dict, list)):
+                    raise ScopeError("Matrix write body must be a JSON object or array")
             check_path(item.path, result.scope.excluded_path_prefixes)
             if item.role != "anonymous" and (item.role not in roles or (item.origin, item.role) not in bindings):
                 raise ScopeError("Matrix role has no credential bound to its origin")

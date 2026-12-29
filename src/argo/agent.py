@@ -250,13 +250,15 @@ remain suspected until independently reproduced.
 
 
 def web_tool_schemas(engagement):
-    methods = [method for method in engagement.scope.http_methods if method in {"GET", "HEAD", "OPTIONS"}]
+    methods = list(engagement.scope.http_methods)
     schemas = {
         "web.request": {
             "type": "object",
             "properties": {
                 "url": {"type": "string", "minLength": 8, "maxLength": 2048},
                 "method": {"enum": methods},
+                "body": {"type": "string", "maxLength": 16384},
+                "idempotency_key": {"type": "string", "minLength": 8, "maxLength": 128},
             },
             "required": ["url"],
             "additionalProperties": False,
@@ -1053,9 +1055,9 @@ def run_agent(
                         result = {"findings": arguments["findings"]}
                     elif name in {"web.request", "web.crawl"} and web_session is not None:
                         if name == "web.request":
-                            methods = [m for m in engagement.scope.http_methods if m in {"GET", "HEAD", "OPTIONS"}]
+                            methods = list(engagement.scope.http_methods)
                             method = arguments.get("method") or ("GET" if "GET" in methods else methods[0])
-                            result = web_session.request(arguments["url"], method)
+                            result = web_session.request(arguments["url"], method, body=arguments.get("body"), idempotency_key=arguments.get("idempotency_key"))
                         else:
                             result = web_session.crawl(
                                 arguments["url"], arguments.get("depth", 1), arguments.get("max_pages", 5)

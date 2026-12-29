@@ -21,7 +21,7 @@ SNIPPET_BYTES = 8192
 MAX_INPUT_BYTES = 1024 * 1024
 
 
-def send(engagement, credential_name, url, method, key, remaining_budget=None):
+def send(engagement, credential_name, url, method, key, remaining_budget=None, body=None, idempotency_key=None):
     credential = next((item for item in engagement.credential_refs if item.name == credential_name), None)
     if credential is None:
         raise ScopeError("Unknown credential reference")
@@ -40,7 +40,8 @@ def send(engagement, credential_name, url, method, key, remaining_budget=None):
             offset = total - remaining_budget
             broker.requests = offset
     response = broker.request(
-        target, method, extra_headers={credential.header: value}, header_origin=credential.origin
+        target, method, extra_headers={credential.header: value}, header_origin=credential.origin,
+        body=body, idempotency_key=idempotency_key,
     )
     body = response["body"]
     text = body[:SNIPPET_BYTES].decode("utf-8", errors="replace")
@@ -75,9 +76,9 @@ def main():
             raise ValueError("Credential value is empty or unavailable")
         engagement = Engagement.model_validate(data["engagement"])
         method = data.get("method", "GET")
-        if method not in {"GET", "HEAD", "OPTIONS"}:
+        if method not in {"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH"} or method not in engagement.scope.http_methods:
             raise ValueError("Method is not permitted")
-        result = send(engagement, str(data["credential"]), str(data["url"]), method, key, data.get("remaining_budget"))
+        result = send(engagement, str(data["credential"]), str(data["url"]), method, key, data.get("remaining_budget"), data.get("body"), data.get("idempotency_key"))
         reply = {"result": result}
     except ScopeError as exc:
         reply = {"error": str(exc)}

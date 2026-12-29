@@ -16,7 +16,10 @@ MAX_REDIRECTS = 3
 MAX_RETRIES = 2
 REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 TRANSIENT_STATUSES = {502, 503, 504}
-PERMITTED_METHODS = {"GET", "HEAD", "OPTIONS"}
+PERMITTED_METHODS = {"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH"}
+WRITE_METHODS = {"POST", "PUT", "PATCH"}
+MAX_WRITE_BODY_BYTES = 16384
+DESTRUCTIVE_SEGMENTS = {"delete", "deletes", "destroy", "remove", "removes", "logout", "pay", "payment", "payments", "checkout", "reset-password", "change-password", "delete-account"}
 EVIDENCE_HEADERS = {
     "cache-control",
     "content-type",
@@ -70,6 +73,7 @@ class HTTPBroker:
     def request(
         self, url: str, method: str = "GET", redirects: int = 3, cors_probe=False, retries: int = 1,
         extra_headers: dict | None = None, header_origin: str | None = None,
+        body: bytes | str | None = None, idempotency_key: str | None = None,
     ) -> dict:
         self.check()
         check_authorization(self.engagement)
@@ -92,6 +96,27 @@ class HTTPBroker:
             raise ScopeError("Invalid retry budget")
         if method not in PERMITTED_METHODS or method not in self.engagement.scope.http_methods:
             raise ScopeError("HTTP method is not permitted by the engagement")
+        if method in WRITE_METHODS:
+            if not self.engagement.scope.active_non_destructive:
+                raise ScopeError("Write methods require active_non_destructive engagement scope")
+            if body is None or idempotency_key is None:
+                raise ScopeError("Write methods require a JSON body and an Idempotency-Key")
+            raw = body.encode() if isinstance(body, str) else body
+            if not isinstance(raw, (bytes, bytearray)) or not 1 <= len(raw) <= MAX_WRITE_BODY_BYTES:
+                raise ScopeError("Write body must be 1-16384 bytes")
+            import json as _json
+            try:
+                parsed = _json.loads(bytes(raw))
+            except Exception:
+                raise ScopeError("Write body must be valid JSON") from None
+            if not isinstance(parsed, (dict, list)):
+                raise ScopeError("Write body must be a JSON object or array")
+            if not isinstance(idempotency_key, str) or not 8 <= len(idempotency_key) <= 128 or any(c in idempotency_key for c in "\r\n\x00 "):
+                raise ScopeError("Invalid Idempotency-Key")
+            redirects = 0
+            retries = 0
+        elif body is not None or idempotency_key is not None:
+            raise ScopeError("Body and Idempotency-Key are only allowed for write methods")
         parsed = urlsplit(url)
         endpoint = origin(f"{parsed.scheme}://{parsed.netloc}")
         if endpoint not in self.engagement.scope.web_origins:
@@ -102,6 +127,8 @@ class HTTPBroker:
         if parsed.username is not None or parsed.password is not None or parsed.fragment:
             raise ScopeError("Request credentials, fragments, or method are not permitted")
         check_path(parsed.path or "/", self.engagement.scope.excluded_path_prefixes)
+        if method in WRITE_METHODS and any(seg.lower() in DESTRUCTIVE_SEGMENTS for seg in parsed.path.split("/")):
+            raise ScopeError("Write methods are blocked on destructive-looking paths")
         host, port = parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80)
         if port in MANAGEMENT_PORTS:
             raise ScopeError("Host management service is never a web target")
@@ -157,13 +184,18 @@ class HTTPBroker:
         watchdog.start()
         failure = None
         try:
+            write_headers = {}
+            if method in WRITE_METHODS:
+                write_headers = {"Content-Type": "application/json", "Idempotency-Key": idempotency_key}
             connection.request(
                 method,
                 path,
+                body=raw if method in WRITE_METHODS else None,
                 headers={
                     "User-Agent": "Argo-Security/0.1",
                     "Accept": "application/json,text/html",
                     "Accept-Encoding": "identity",
+                    **write_headers,
                     **({"Origin": PROBE_ORIGIN} if cors_probe else {}),
                     **(applied or {}),
                 },

@@ -24,6 +24,7 @@ class Scope(Contract):
     network_ports: list[int] = []
     excluded_path_prefixes: list[str] = ["/logout", "/payments"]
     http_methods: list[str] = ["GET", "HEAD", "OPTIONS"]
+    active_non_destructive: bool = False
 
 
 class Actions(Contract):
@@ -66,8 +67,9 @@ class MatrixCheck(Contract):
     id: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,31}$")
     origin: str
     role: str = Field(pattern=r"^(anonymous|[a-z0-9][a-z0-9-]{0,31})$")
-    method: Literal["GET", "HEAD", "OPTIONS"] = "GET"
+    method: Literal["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH"] = "GET"
     path: str = Field(min_length=1, max_length=1024)
+    body: str | None = Field(default=None, max_length=16384)
     expect: Literal["allowed", "denied"]
     forbidden_fields: list[str] = Field(default_factory=list, max_length=20)
 
