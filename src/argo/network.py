@@ -5,6 +5,8 @@ import socket
 import ssl
 import threading
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from urllib.parse import urljoin, urlsplit
 
 from argo.contracts import Engagement
@@ -16,6 +18,23 @@ MAX_REDIRECTS = 3
 MAX_RETRIES = 2
 REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 TRANSIENT_STATUSES = {502, 503, 504}
+RATE_LIMIT_STATUSES = {429}
+RATE_LIMIT_SIGNAL_STATUSES = {403, 503}
+RATE_LIMIT_HEADERS = ("retry-after", "x-ratelimit-reset", "x-rate-limit-reset")
+RATE_LIMIT_SIGNATURES = (
+    b"rate limit",
+    b"rate-limit",
+    b"ratelimit",
+    b"too many requests",
+    b"slow down",
+    b"captcha",
+    b"challenge-platform",
+)
+BACKOFF_LEVELS = 4
+BACKOFF_BASE_SECONDS = 1.0
+BACKOFF_MAX_WAIT = 30.0
+BACKOFF_CLEAN_RESPONSES = 20
+BACKOFF_IDLE_SECONDS = 30.0
 PERMITTED_METHODS = {"GET", "HEAD", "OPTIONS"}
 EVIDENCE_HEADERS = {
     "cache-control",
@@ -31,6 +50,35 @@ EVIDENCE_HEADERS = {
     "x-argo-lab",
     "server",
 }
+
+
+def parse_retry_after(value, now=None):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.isdigit():
+        return min(float(text), BACKOFF_MAX_WAIT)
+    try:
+        moment = parsedate_to_datetime(text)
+    except (TypeError, ValueError):
+        return None
+    if moment is None:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    reference = now or datetime.now(timezone.utc)
+    return min(max(0.0, (moment - reference).total_seconds()), BACKOFF_MAX_WAIT)
+
+
+def rate_limited(status, headers, body):
+    if status in RATE_LIMIT_STATUSES:
+        return True
+    if status not in RATE_LIMIT_SIGNAL_STATUSES:
+        return False
+    if any(name in headers for name in RATE_LIMIT_HEADERS):
+        return True
+    lowered = (body or b"").lower()
+    return any(signature in lowered for signature in RATE_LIMIT_SIGNATURES)
 
 
 class PinnedHTTP(http.client.HTTPConnection):
@@ -62,7 +110,47 @@ class HTTPBroker:
         self.check = check
         self.requests = 0
         self.last = {}
+        self.backoff = {}
         self.deadline = time.monotonic() + engagement.limits.max_tool_seconds
+
+    def host_backoff(self, endpoint: str) -> dict:
+        return self.backoff.setdefault(
+            endpoint, {"level": 0, "clean": 0, "until": 0.0, "last_limit": 0.0}
+        )
+
+    def _wait(self, seconds: float):
+        remaining = seconds
+        while remaining > 0:
+            self.check()
+            if self.deadline - time.monotonic() <= 0:
+                raise ScopeError("HTTP adapter deadline exceeded")
+            slice_seconds = min(remaining, 0.05)
+            time.sleep(slice_seconds)
+            remaining -= slice_seconds
+
+    def _pending_backoff(self, endpoint: str) -> float:
+        state = self.host_backoff(endpoint)
+        now = time.monotonic()
+        if state["level"] and now - state["last_limit"] >= BACKOFF_IDLE_SECONDS:
+            state.update(level=0, clean=0, until=0.0)
+        return max(0.0, state["until"] - now)
+
+    def _note_response(self, endpoint: str, status: int, headers: dict, body: bytes):
+        state = self.host_backoff(endpoint)
+        now = time.monotonic()
+        if not rate_limited(status, headers, body):
+            state["clean"] += 1
+            if state["level"] and state["clean"] >= BACKOFF_CLEAN_RESPONSES:
+                state.update(level=0, clean=0, until=0.0)
+            return
+        state["level"] = min(state["level"] + 1, BACKOFF_LEVELS)
+        gap = BACKOFF_BASE_SECONDS * 2 ** (state["level"] - 1)
+        announced = parse_retry_after(headers.get("retry-after"))
+        if announced is not None:
+            gap = max(gap, announced)
+        state["until"] = now + min(gap, BACKOFF_MAX_WAIT)
+        state["last_limit"] = now
+        state["clean"] = 0
 
     def get(self, url: str, redirects: int = 3, cors_probe=False) -> dict:
         return self.request(url, "GET", redirects, cors_probe)
@@ -128,10 +216,11 @@ class HTTPBroker:
         pause = 1 / self.engagement.limits.max_requests_per_second_per_target - (
             time.monotonic() - self.last.get(endpoint, 0)
         )
-        while pause > 0:
-            self.check()
-            time.sleep(min(pause, 0.05))
-            pause -= 0.05
+        if pause > 0:
+            self._wait(pause)
+        backoff = self._pending_backoff(endpoint)
+        if backoff > 0:
+            self._wait(backoff)
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             raise ScopeError("HTTP adapter deadline exceeded")
@@ -188,6 +277,7 @@ class HTTPBroker:
             if retries > 0:
                 return self.request(url, method, redirects, cors_probe, retries - 1, extra_headers, header_origin)
             raise ScopeError("HTTP transport failed: " + failure)
+        self._note_response(endpoint, status, headers, body)
         if status in REDIRECT_STATUSES and "location" in headers:
             if redirects <= 0:
                 raise ScopeError("Redirect budget exhausted")
