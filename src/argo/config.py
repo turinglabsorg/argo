@@ -44,6 +44,8 @@ def profile_policy(profile):
         "protocol": profile.protocol,
         "base_url": profile.base_url,
         "scope": "loopback" if loopback_endpoint(profile.base_url) else "remote_host",
+        "context_window": profile.context_window,
+        "max_tokens": profile.max_tokens,
     }
 
 

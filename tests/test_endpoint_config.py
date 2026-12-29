@@ -1,10 +1,12 @@
 import json
 import os
+import sys
 
 import pytest
 from pydantic import ValidationError
 from test_providers import endpoint
 
+import argo.cli as cli
 import argo.finding_review as finding_review
 from argo.agent_models import review_response
 from argo.config import ProjectConfig, apply, load_project_config, resolve
@@ -103,6 +105,29 @@ def test_loopback_inference_records_no_gap(tmp_path):
     resolved = resolve(None, path)
     assert resolved.gaps() == []
     assert resolved.policy()["roles"]["coordinator"]["scope"] == "loopback"
+
+
+def test_a_declared_context_window_replaces_the_endpoint_fallback(tmp_path):
+    path = settings_file(tmp_path)
+    save_endpoint("Glimmer", "http://127.0.0.1:8000/v1", "glimmer", path, context_window=131072, max_tokens=8192)
+    profile = next(item for item in load_settings(path).profiles if item.name == "Glimmer")
+    assert (profile.context_window, profile.max_tokens) == (131072, 8192)
+    policy = resolve(None, path).policy()["roles"]["coordinator"]
+    assert policy["context_window"] == 131072
+
+
+def test_the_models_command_sets_a_declared_context_window(tmp_path, monkeypatch):
+    path = tmp_path / "models.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["argo", "models", "--settings", str(path), "--add", "Glimmer", "--url", "http://127.0.0.1:8000/v1", "--model", "glimmer", "--context", "131072", "--max-tokens", "8192"],
+    )
+    assert cli.main() == 0
+    saved = load_settings(path)
+    profile = next(item for item in saved.profiles if item.name == "Glimmer")
+    assert (profile.context_window, profile.max_tokens) == (131072, 8192)
+    assert saved.roles["coordinator"] == "Glimmer"
 
 
 def test_project_configuration_selects_a_globally_defined_profile(tmp_path):

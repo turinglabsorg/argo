@@ -38,6 +38,8 @@ def main():
     models.add_argument("--model", metavar="MODEL", help="Model ID for --add")
     models.add_argument("--protocol", choices=["ollama", "openai", "anthropic"], default="openai", help="Endpoint protocol for --add")
     models.add_argument("--credential", default="", help="Hush credential name for --add")
+    models.add_argument("--context", type=int, metavar="TOKENS", help="Context window for --add, when the endpoint advertises none")
+    models.add_argument("--max-tokens", dest="max_tokens", type=int, metavar="TOKENS", help="Output token cap for --add")
     commands.add_parser("runs")
     sub = commands.add_parser("agent", help="Run the agent in an offline Docker workspace")
     sub.add_argument("task")
@@ -125,7 +127,7 @@ def main():
             elif args.add:
                 if not args.url or not args.model:
                     raise ValueError("--add requires --url and --model")
-                settings = save_endpoint(args.add, args.url, args.model, args.settings, protocol=args.protocol, credential=args.credential)
+                settings = save_endpoint(args.add, args.url, args.model, args.settings, protocol=args.protocol, credential=args.credential, context_window=args.context, max_tokens=args.max_tokens)
             else:
                 settings = load_settings(args.settings)
             output = {"settings": str(args.settings),

@@ -573,6 +573,12 @@ def run_agent(
         limits = model_limits(coordinator, check, refresh=True)
         store.add("model_limits", limits.model_dump())
         progress("model limits", limits=limits.model_dump())
+        if limits.source.startswith("Fallback"):
+            gaps.append(
+                "The coordinator endpoint advertises no context window, so the run used argo's fallback of "
+                + f"{limits.context_window:,} tokens: long tool output compacts early and can stop the run as incomplete. "
+                + "Declare the real window with argo models --add NAME --context TOKENS."
+            )
         store.add("agent_policy", policy)
         if skip_reviews:
             progress("review policy", status="Model reviews skipped by operator · runtime tests required")

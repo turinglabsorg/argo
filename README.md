@@ -40,6 +40,7 @@ The TUI creates endpoint profiles, tests structured output and assigns the revie
     argo models --add Review --url https://review.example/v1 --model review-model --protocol openai
     argo models --set-role reviewer Review
     argo models --set-role analyst Review                            # named specialist
+    argo models --add Review --context 131072                        # declare a context window the endpoint does not advertise
 
 The same configuration lives in ~/.argo/models.json:
 
