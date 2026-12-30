@@ -39,8 +39,8 @@ class ReviewLimits:
     output_budgets: tuple[int, ...] = (4096, 8192)
 
 
-def review_limits(profile, check=lambda: None):
-    return ReviewLimits(context_window=model_limits(profile, check).context_window)
+def review_limits(profile, check=lambda: None, refresh=False):
+    return ReviewLimits(context_window=model_limits(profile, check, refresh=refresh).context_window)
 
 
 def review_error(error):
@@ -222,7 +222,9 @@ def affordable_advisories(limits, intelligence):
 
 
 def review(profile, files, check=lambda: None, on_text=None, on_reasoning=None, on_status=None, intelligence=None):
-    limits = review_limits(profile, check)
+    # The window decides how the source is batched, so it is asked to the endpoint this review talks
+    # to: a cached probe can belong to another endpoint that answered on the same address earlier.
+    limits = review_limits(profile, check, refresh=True)
     intelligence, uncarried_advisories = affordable_advisories(limits, intelligence)
     reference, unreachable = reference_files(files, batch_budget(limits, intelligence)) if len(files) > 1 else ({}, [])
     batches = review_batches(files, limits, intelligence, reference)

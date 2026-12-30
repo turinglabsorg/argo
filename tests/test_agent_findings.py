@@ -87,19 +87,27 @@ def test_third_reviewer_routes_over_http_and_persists_suspected_findings(tmp_pat
         calls.append(body)
         return {'summary': 'Ownership must be checked', 'suspected_findings': [{'path': 'app.py', 'issue': 'Missing ownership check', 'remediation': 'Verify the owner'}]}
 
-    actions = [{'action': 'security.review', 'parameters': {'model': model, 'paths': ['app.py']}}, {'action': 'finish', 'parameters': {'summary': 'Review complete'}}]
+    request = {'action': 'security.review', 'parameters': {'model': model, 'paths': ['app.py']}}
+
+    def coordinate(_body):
+        # Ask for the specialist once and finish after it answered. Reading the specialist's own calls
+        # keeps the intent even when a coordinator turn is retried or recovered before dispatch.
+        return {'action': 'finish', 'parameters': {'summary': 'Review complete'}} if calls else request
+
+    actions = coordinate if model == 'deep' else [request, {'action': 'finish', 'parameters': {'summary': 'Review complete'}}]
     with endpoint('ollama', replies=local_reply) as (local, _), endpoint('openai', replies=actions) as (coding, _):
-        result = run_agent('Review using the configured specialist, without edits', tmp_path, seed={'app.py': 'value = 1'}, coordinator=coding, use_mcp=False, max_steps=2, config=local_inference(local))
+        result = run_agent('Review using the configured specialist, without edits', tmp_path, seed={'app.py': 'value = 1'}, coordinator=coding, use_mcp=False, max_steps=3 if model == 'deep' else 2, config=local_inference(local))
     path = Path(result['report']).parent
     report = json.loads((path / 'report.json').read_text())
-    assert local.model in report['models']['specialists'].values()
+    trace = json.dumps({'status': report['status'], 'summary': report['summary'], 'coverage_gaps': report['coverage_gaps'], 'action_errors': report['action_errors'], 'provider_retries': report['provider_retries'], 'context_compactions': report['context_compactions']})[:1200]
+    assert local.model in report['models']['specialists'].values(), trace
     if model == 'deep':
-        assert len(calls) == 1 and calls[0]['model'] == local.model
-        assert len(report['findings']) == 1
+        assert len(calls) == 1 and calls[0]['model'] == local.model, trace
+        assert len(report['findings']) == 1, trace
         assert report['findings'][0]['status'] == 'suspected'
-        assert report['tools'][0]['model'] == local.model
+        assert report['tools'][0]['model'] == local.model, trace
     else:
-        assert calls == [] and report['findings'] == []
+        assert calls == [] and report['findings'] == [], trace
     assert verify(path)['status'] == 'verified'
 
 

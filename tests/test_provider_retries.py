@@ -7,11 +7,12 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 import httpx
 import pytest
+from test_providers import bound_server
 from test_providers import endpoint as provider_endpoint
 from textual.widgets import TextArea
 
@@ -95,7 +96,7 @@ def flaky_endpoint(protocol="openai", failure_calls=(), failure="stream", replie
                     wire += "data: [DONE]\n\n"
                 self.send(wire.encode(), "text/event-stream")
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = bound_server(Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:

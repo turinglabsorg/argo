@@ -1,4 +1,5 @@
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -6,8 +7,10 @@ import pytest
 from test_providers import endpoint, local_inference
 
 from argo.agent import run_agent
-from argo.agent_models import review_limits
+from argo.agent_models import review, review_limits
+from argo.context_budget import ModelLimits
 from argo.evidence import read_evidence, verify
+from argo.providers import LIMIT_CACHE
 
 
 def test_review_limits_follow_the_configured_endpoint():
@@ -15,6 +18,24 @@ def test_review_limits_follow_the_configured_endpoint():
         assert review_limits(profile).context_window == 65536
     with endpoint("openai") as (profile, _):
         assert review_limits(profile).context_window == 16384
+
+
+def test_a_review_takes_its_window_from_the_endpoint_it_talks_to():
+    stale = ModelLimits(context_window=1024)
+
+    def reply(_):
+        return {"summary": "Reviewed source", "suspected_findings": []}
+
+    metadata = {"capabilities": ["completion", "thinking"], "model_info": {"qwen35.context_length": 65536}}
+    with endpoint("ollama", replies=reply, metadata=metadata) as (profile, records):
+        key = (profile.protocol, profile.base_url, profile.model, profile.credential, profile.context_window)
+        LIMIT_CACHE[key] = (time.monotonic(), stale)
+        review(profile, {"app.py": "value = 1"})
+        chats = [record["body"] for record in records if record["path"] == "/api/chat"]
+        probes = [record for record in records if record["path"] == "/api/show"]
+        assert len(probes) == 1
+        assert len(chats) == 1
+        assert chats[0]["options"]["num_ctx"] == 65536
 
 
 @pytest.mark.live
