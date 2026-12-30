@@ -13,6 +13,7 @@ from argo.contracts import Engagement
 from argo.scope import ScopeError, check_authorization, check_path, origin
 
 MANAGEMENT_PORTS = {22, 2375, 2376, 11434}
+CARRIER_GRADE_NAT = ipaddress.ip_network("100.64.0.0/10")
 PROBE_ORIGIN = "https://argo-cors-probe.invalid"
 MAX_REDIRECTS = 3
 MAX_RETRIES = 2
@@ -79,6 +80,13 @@ def rate_limited(status, headers, body):
         return True
     lowered = (body or b"").lower()
     return any(signature in lowered for signature in RATE_LIMIT_SIGNATURES)
+
+
+def carrier_grade_nat(address):
+    """100.64.0.0/10 is neither private nor reserved to Python, but it is carrier
+    space: Tailscale and provider CGNAT live there, so a name that resolves into it
+    reaches infrastructure the engagement never authorized."""
+    return isinstance(address, ipaddress.IPv4Address) and address in CARRIER_GRADE_NAT
 
 
 class PinnedHTTP(http.client.HTTPConnection):
@@ -202,7 +210,8 @@ class HTTPBroker:
             address = mapped or address
             if address.is_link_local or address.is_multicast or address.is_unspecified or address.is_reserved:
                 raise ScopeError("Forbidden network address")
-            if address.is_private:
+            carrier = carrier_grade_nat(address)
+            if address.is_private or carrier:
                 if host == "localhost" and address.is_loopback:
                     continue
                 try:
@@ -210,7 +219,11 @@ class HTTPBroker:
                         continue
                 except ValueError:
                     pass
-                raise ScopeError("Private targets must be explicitly scoped by IP")
+                raise ScopeError(
+                    "Carrier-grade NAT targets must be explicitly scoped by IP"
+                    if carrier
+                    else "Private targets must be explicitly scoped by IP"
+                )
         if self.requests >= self.engagement.limits.max_total_target_requests:
             raise ScopeError("Aggregate target request budget exhausted")
         pause = 1 / self.engagement.limits.max_requests_per_second_per_target - (
