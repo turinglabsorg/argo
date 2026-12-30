@@ -32,18 +32,19 @@ def main():
             credential.origin + "/api/preview/login",
             "POST",
             body=json.dumps({"password": password}),
-            idempotency_key="preview-" + __import__("hashlib").sha256(password.encode()).hexdigest()[:24],
+            content_type="application/json",
             include_set_cookie=True,
         )
         if response["status"] not in {200, 201}:
             raise ScopeError("Preview login failed")
         session = None
         raw_cookies = next((v for k, v in response["headers"].items() if k.lower() == "set-cookie"), "")
-        for raw in raw_cookies.split(","):
-            name, sep, value = raw.strip().split(";", 1)[0].partition("=")
-            if sep and name == "__Host-portal_preview" and value:
+        marker = "__Host-portal_preview="
+        index = raw_cookies.find(marker)
+        if index >= 0:
+            value = raw_cookies[index + len(marker):].split(";", 1)[0].strip()
+            if value:
                 session = value
-                break
         if not session:
             try:
                 parsed = json.loads(response["body"].decode("utf-8", errors="replace"))

@@ -1,11 +1,8 @@
 import ast
-import asyncio
 import hashlib
 import json
-import math
 import re
 import sys
-import time
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import PurePosixPath
@@ -13,226 +10,70 @@ from queue import Empty, Full, Queue
 from threading import Event
 
 import httpx
-from jsonschema import Draft202012Validator, ValidationError
+from jsonschema import ValidationError
 
 from argo.chat import display_text
-from argo.context_budget import ModelLimits, estimate_tokens
+from argo.context_budget import estimate_tokens
 from argo.evidence import clean
-from argo.inference import connect_timeout, endpoint, local_models
 from argo.model_activity import analysis_text
-from argo.providers import generate
-
-CODER = "argo-coder:30b-a3b"
-ANALYST = "argo-foundation-sec:8b"
-REVIEWER = "argo-vulnllm:7b"
-QWEN = "argo-qwen:27b"
-SPECIALISTS = {"foundation": ANALYST, "vulnllm": REVIEWER, "qwen": QWEN}
-MODELS = [CODER, *SPECIALISTS.values()]
-CONTEXT_LIMIT = None
-# Three reviewers share one GPU, so the slowest sustained rate observed for the 27B reviewer,
-# not its best, is what a deadline has to survive.
-SLOWEST_TOKENS_PER_SECOND = 2
+from argo.providers import (
+    ProviderHTTPError,
+    ProviderResponseError,
+    ProviderRetryExhausted,
+    ProviderTransientError,
+    generate,
+    model_limits,
+)
 
 
-@dataclass(frozen=True)
-class ReviewLimits:
-    context_window: int = 16384
-    output_budgets: tuple[int, ...] = (4096, 8192)
-    deadline: int = 300
-    read_timeout: int = 120
-    temperature: float = 0
-    max_response_bytes: int = 2 * 1024**2
-
-
-def review_limits(model):
-    if model == ANALYST:
-        return ReviewLimits(deadline=1200, temperature=0.3)
-    if model == REVIEWER:
-        return ReviewLimits(deadline=1200, read_timeout=240)
-    if model == QWEN:
-        # Thinking tokens count against num_predict: an 8,192 first attempt cannot reach the answer.
-        # A single budget keeps the context requirement unchanged, which a larger ceiling would inflate.
-        return ReviewLimits(32768, (16384,), 3600, 600, 0.6, 8 * 1024**2)
-    return ReviewLimits()
-
-
-def select_context_limit(limit):
-    global CONTEXT_LIMIT
-    if limit is not None and (type(limit) is not int or not 1024 <= limit <= 100_000_000):
-        raise ValueError("The local reviewer context limit must be between 1,024 and 100,000,000 tokens")
-    CONTEXT_LIMIT = limit
-    return CONTEXT_LIMIT
-
-
-def review_context_window(model, messages, schema, metadata):
-    limits = review_limits(model)
-    if model != QWEN:
-        return limits.context_window
-    info = metadata.get("model_info", {})
-    architecture = info.get("general.architecture") if isinstance(info, dict) else None
-    advertised = info.get(f"{architecture}.context_length") if architecture else None
-    capacity = advertised if type(advertised) is int and 1024 <= advertised <= 100_000_000 else limits.context_window
-    if CONTEXT_LIMIT is not None:
-        capacity = min(capacity, CONTEXT_LIMIT)
-    required = math.ceil((estimate_tokens(messages) + estimate_tokens(schema) + limits.output_budgets[-1] + 1024) / 0.9)
-    if required > capacity:
-        raise LocalModelError("context", f"Complete review requires approximately {required:,} tokens including output reserve and headroom, exceeding Qwen's advertised context of {capacity:,}; retain complete evidence and record the capacity blocker.")
-    return min(capacity, max(limits.context_window, math.ceil(required / 32768) * 32768))
-
-
-class LocalModelError(RuntimeError):
+class ReviewError(RuntimeError):
     def __init__(self, category, message, partial_review=None):
         self.category = category
         self.partial_review = partial_review
         super().__init__(message)
 
 
-def local_model_error(error):
-    if isinstance(error, LocalModelError):
+@dataclass(frozen=True)
+class ReviewLimits:
+    context_window: int = 16384
+    output_budgets: tuple[int, ...] = (4096, 8192)
+
+
+def review_limits(profile, check=lambda: None):
+    return ReviewLimits(context_window=model_limits(profile, check).context_window)
+
+
+def review_error(error):
+    if isinstance(error, ReviewError):
+        return str(error)
+    if isinstance(error, ProviderResponseError):
+        return error.MESSAGES.get(error.code, str(error))
+    if isinstance(error, (ProviderHTTPError, ProviderTransientError, ProviderRetryExhausted)):
         return str(error)
     if isinstance(error, httpx.TimeoutException):
-        return "Ollama timed out waiting for the next response chunk."
-    if isinstance(error, httpx.HTTPStatusError):
-        return f"Ollama returned HTTP {error.response.status_code}."
+        return "The reviewer endpoint timed out."
     if isinstance(error, httpx.ConnectError):
-        return "Cannot connect to local Ollama."
-    if isinstance(error, httpx.TransportError):
-        return "The Ollama connection ended during the response."
+        return "Cannot connect to the reviewer endpoint."
+    if isinstance(error, httpx.HTTPError):
+        return "The reviewer connection ended during the response."
     if isinstance(error, ValidationError):
-        return "The model answer did not match the review format."
+        return "The reviewer answer did not match the review format."
     if isinstance(error, ValueError):
-        # Controller-raised budget and role errors are our own text and name the real cause.
         return str(error)[:300]
-    return "The local review failed before producing a valid answer."
+    return "The reviewer failed before producing a valid answer."
 
 
-def review_failure(model, error):
-    result = {"model": model, "status": "failed", "error": local_model_error(error)}
-    if isinstance(error, LocalModelError) and error.partial_review:
+def review_failure(profile, error, role=None):
+    result = {"model": profile.model, "status": "failed", "error": review_error(error)}
+    if role is not None:
+        result["role"] = role
+    if isinstance(error, ReviewError) and error.partial_review:
         result.update(error.partial_review)
     return result
 
 
-def structured(model, messages, schema, check=lambda: None, tokens=4096, profile=None, on_text=None, on_reasoning=None, on_retry=lambda _: None, session_id=None, on_usage=lambda _: None, resample=False):
-    if profile is not None:
-        return generate(profile, messages, schema, check, tokens, on_retry=on_retry, session_id=session_id, on_usage=on_usage, resample=resample)
-    if model not in MODELS:
-        raise ValueError("Only installed, explicitly configured local roles are permitted")
-    return asyncio.run(local_structured(model, messages, schema, check, tokens, on_text, on_reasoning))
-
-
-async def wait_local(awaitable, check, started, deadline, idle_timeout=None):
-    pending = asyncio.ensure_future(awaitable)
-    waiting = time.monotonic()
-    try:
-        while True:
-            check()
-            if time.monotonic() - started > deadline:
-                raise LocalModelError("budget", f"Local review exceeded its {deadline:,}-second deadline.")
-            if idle_timeout is not None and time.monotonic() - waiting > idle_timeout:
-                raise httpx.ReadTimeout("Ollama stopped sending review output")
-            done, _ = await asyncio.wait({pending}, timeout=0.2)
-            if done:
-                return pending.result()
-    finally:
-        if not pending.done():
-            pending.cancel()
-        await asyncio.gather(pending, return_exceptions=True)
-
-
-async def local_structured(model, messages, schema, check, tokens, on_text, on_reasoning):
-    limits = review_limits(model)
-    started = time.monotonic()
-    deadline = limits.deadline
-    content, reasoning, received, done, updated = "", "", 0, False, 0.0
-    done_reason, previous_text, previous_reasoning = None, "", ""
-    payload = {
-        "model": model, "messages": clean(messages), "format": schema,
-        "stream": True, "think": False, "keep_alive": "5m",
-        "options": {"temperature": limits.temperature, "num_ctx": limits.context_window, "num_predict": tokens or limits.output_budgets[0]},
-    }
-    timeout = httpx.Timeout(limits.read_timeout, connect=connect_timeout(), read=None if model == QWEN else limits.read_timeout)
-    async with httpx.AsyncClient(timeout=timeout, trust_env=False, follow_redirects=False) as client:
-        if model in SPECIALISTS.values():
-            check()
-            metadata = await wait_local(client.post(endpoint() + "/api/show", json={"model": model}, timeout=httpx.Timeout(30, connect=connect_timeout())), check, started, limits.deadline)
-            metadata.raise_for_status()
-            metadata = metadata.json()
-            if not isinstance(metadata, dict) or not isinstance(metadata.get("capabilities", []), list):
-                raise LocalModelError("metadata", "Ollama returned invalid model capabilities.")
-            payload["think"] = "thinking" in metadata.get("capabilities", [])
-            payload["options"]["num_ctx"] = review_context_window(model, payload["messages"], schema, metadata)
-            if model == QWEN:
-                # Reading the slice scales with context, but the time is spent emitting the budget
-                # we granted. Sizing the deadline on context alone shortens it exactly when the
-                # batch is small, which kills the model mid-answer with output still owed.
-                prefill = limits.deadline * max(1, math.ceil(payload["options"]["num_ctx"] / 65536))
-                generation = math.ceil(payload["options"]["num_predict"] / SLOWEST_TOKENS_PER_SECOND)
-                deadline = min(14400, max(prefill, generation))
-        request = client.build_request("POST", endpoint() + "/api/chat", json=payload)
-        response = await wait_local(client.send(request, stream=True), check, started, deadline)
-        try:
-            response.raise_for_status()
-            lines = response.aiter_lines()
-            while True:
-                try:
-                    idle = limits.read_timeout if model == QWEN and (content or reasoning) else None
-                    line = await wait_local(anext(lines), check, started, deadline, idle_timeout=idle)
-                except StopAsyncIteration:
-                    break
-                check()
-                if not line.strip():
-                    continue
-                received += len(line.encode())
-                if received > limits.max_response_bytes:
-                    raise LocalModelError("budget", f"Local review exceeded its {limits.max_response_bytes // 1024**2} MiB response size limit.")
-                try:
-                    chunk = json.loads(line)
-                except ValueError as exc:
-                    raise LocalModelError("format", "Ollama returned a malformed stream.") from exc
-                if not isinstance(chunk, dict) or not isinstance(chunk.get("message", {}), dict):
-                    raise LocalModelError("format", "Ollama returned an invalid stream chunk.")
-                if "error" in chunk:
-                    raise LocalModelError("generation", "Ollama could not generate the local review.")
-                message = chunk.get("message", {})
-                if any(not isinstance(message.get(key, ""), str) for key in ("content", "thinking")):
-                    raise LocalModelError("format", "Ollama returned invalid response text.")
-                content += message.get("content", "")
-                reasoning += message.get("thinking", "")
-                done = chunk.get("done", False)
-                done_reason = chunk.get("done_reason")
-                if done or time.monotonic() - updated >= 0.15:
-                    preview = analysis_text(display_text(content))
-                    thought = display_text(reasoning)[-16000:]
-                    if on_reasoning and thought and thought != previous_reasoning:
-                        on_reasoning(thought)
-                        previous_reasoning = thought
-                    if on_text and preview and preview != previous_text:
-                        on_text(preview)
-                        previous_text = preview
-                    updated = time.monotonic()
-                if done:
-                    break
-        finally:
-            await response.aclose()
-    check()
-    if not done:
-        raise LocalModelError("incomplete", "Ollama closed the stream before completing the answer.")
-    if done_reason == "length":
-        raise LocalModelError("length", f"Local review reached its {payload['options']['num_predict']:,}-token output limit.")
-    try:
-        data = json.loads(display_text(content))
-    except ValueError as exc:
-        raise LocalModelError("format", "The local model returned incomplete or invalid JSON.") from exc
-    Draft202012Validator(schema).validate(data)
-    return data
-
-
-def ready():
-    installed = {item["name"] for item in local_models()}
-    missing = {CODER} - installed
-    if missing:
-        raise RuntimeError("Install missing local roles with scripts/install_models.py: " + ", ".join(sorted(missing)))
+def structured(profile, messages, schema, check=lambda: None, tokens=None, on_retry=lambda _: None, session_id=None, on_usage=lambda _: None, resample=False, on_text=None, on_reasoning=None):
+    return generate(profile, messages, schema, check, tokens=tokens, on_retry=on_retry, session_id=session_id, on_usage=on_usage, resample=resample, on_text=on_text, on_reasoning=on_reasoning)
 
 
 def apply_patches(current, edits):
@@ -308,12 +149,14 @@ def edit_request(instruction, paths, files, task="", feedback=None):
 
 
 def edit(instruction, paths, files, check=lambda: None, task="", feedback=None, profile=None, on_retry=lambda _: None, session_id=None, on_usage=lambda _: None, validate_code=lambda _: None):
+    if profile is None:
+        raise ValueError("A configured coordinator or coder endpoint is required")
     messages, schema = edit_request(instruction, paths, files, task, feedback)
     available = set(sys.stdlib_module_names) | {"pytest", "bandit", "yaml", "rich", "pluggy", "packaging", "stevedore", "pygments", "markdown_it", "mdurl", "iniconfig"}
     available |= {path.split("/")[0].removesuffix(".py") for path in files.keys() | set(paths)}
-    coding = profile.model_copy(update={"output_mode": "prompt"}) if profile is not None else None
+    coding = profile.model_copy(update={"output_mode": "prompt"})
     for attempt in range(3):
-        result = structured(profile.model if profile else CODER, messages, schema, check, tokens=None if profile else 6144, on_retry=on_retry, **({"profile": coding, "session_id": session_id, "on_usage": on_usage} if profile else {}))
+        result = structured(coding, messages, schema, check, tokens=None, on_retry=on_retry, session_id=session_id, on_usage=on_usage)
         try:
             values = decode_coder_files(result, files)
             for path, content in values.items():
@@ -361,10 +204,10 @@ def imported_modules(source):
 MIN_SOURCE_BUDGET = 2048
 
 
-def affordable_advisories(model, intelligence):
+def affordable_advisories(limits, intelligence):
     """Carry the advisories this reviewer's context can hold, and name the ones it cannot.
 
-    Advisory text is spent from the same window as the source. A 16k reviewer handed six
+    Advisory text is spent from the same window as the source. A small reviewer handed six
     advisories has nothing left to read the code with: it fails before its first inference,
     which assesses neither the advisories nor the source. A smaller reviewer therefore takes
     fewer advisories per pass rather than none of the work.
@@ -372,18 +215,17 @@ def affordable_advisories(model, intelligence):
     advisories = list((intelligence or {}).get("advisories") or [])
     if not advisories:
         return intelligence, []
-    while advisories and batch_budget(model, {**intelligence, "advisories": advisories}) < MIN_SOURCE_BUDGET:
+    while advisories and batch_budget(limits, {**intelligence, "advisories": advisories}) < MIN_SOURCE_BUDGET:
         advisories.pop()
     omitted = sorted(item["id"] for item in intelligence["advisories"][len(advisories):])
     return ({**intelligence, "advisories": advisories} if advisories else None), omitted
 
 
-def review(model, files, check=lambda: None, on_text=None, on_reasoning=None, on_status=None, intelligence=None):
-    if model not in SPECIALISTS.values():
-        raise ValueError("Choose a configured local security reviewer")
-    intelligence, uncarried_advisories = affordable_advisories(model, intelligence)
-    reference, unreachable = reference_files(files, batch_budget(model, intelligence)) if len(files) > 1 else ({}, [])
-    batches = review_batches(files, model, intelligence, reference)
+def review(profile, files, check=lambda: None, on_text=None, on_reasoning=None, on_status=None, intelligence=None):
+    limits = review_limits(profile, check)
+    intelligence, uncarried_advisories = affordable_advisories(limits, intelligence)
+    reference, unreachable = reference_files(files, batch_budget(limits, intelligence)) if len(files) > 1 else ({}, [])
+    batches = review_batches(files, limits, intelligence, reference)
     pending, offsets = [], dict.fromkeys(files, 0)
     for batch in batches:
         spans = {path: (offsets[path], offsets[path] + len(source)) for path, source in batch.items()}
@@ -425,9 +267,9 @@ def review(model, files, check=lambda: None, on_text=None, on_reasoning=None, on
         ranges = {path: {"start_line": files[path][:start].count("\n") + 1, "end_line": files[path][:end].count("\n") + 1, "partial_file": start != 0 or end != len(files[path])} for path, (start, end) in spans.items()}
         try:
             shared = {path: source for path, source in reference.items() if path not in batch}
-            result = review_batch(model, batch, check, update, on_reasoning=on_reasoning, on_status=on_status, intelligence=intelligence, source_ranges=ranges, reference=shared)
+            result = review_batch(profile, batch, check, update, on_reasoning=on_reasoning, on_status=on_status, intelligence=intelligence, source_ranges=ranges, reference=shared)
         except (httpx.HTTPError, OSError, RuntimeError, ValueError, ValidationError) as exc:
-            children = split_review_batch(batch) if isinstance(exc, LocalModelError) and exc.category == "length" and depth < 2 else []
+            children = split_review_batch(batch) if isinstance(exc, ReviewError) and exc.category == "length" and depth < 2 else []
             if children:
                 check()
                 recoveries.append({"reason": "output_limit", "paths": list(batch), "split_depth": depth + 1})
@@ -441,8 +283,8 @@ def review(model, files, check=lambda: None, on_text=None, on_reasoning=None, on
                 if on_status:
                     on_status(f"Output limit reached · retrying smaller source batches (split {depth + 1}/2)")
                 continue
-            category = exc.category if isinstance(exc, LocalModelError) else "review"
-            raise LocalModelError(category, local_model_error(exc), collected()) from exc
+            category = exc.category if isinstance(exc, ReviewError) else "review"
+            raise ReviewError(category, review_error(exc), collected()) from exc
         results.append(result)
         segments.append({"ranges": spans, "source_sha256": {path: hashlib.sha256(clean(source).encode()).hexdigest() for path, source in batch.items()}, "result": result})
     return collected()
@@ -463,46 +305,47 @@ def split_review_batch(files):
     return [{path: source[:middle]}, {path: source[middle:]}]
 
 
-def review_team(files, check=lambda: None, on_progress=lambda *_args, **_kwargs: None, on_result=lambda *_: None, intelligence=None):
+def review_team(specialists, files, check=lambda: None, on_progress=lambda *_args, **_kwargs: None, on_result=lambda *_: None, intelligence=None):
     stopped = Event()
     updates = Queue(maxsize=64)
+    roles = list(specialists)
 
     def worker_check():
         if stopped.is_set():
-            raise CancelledError("Local reviewers stopped")
+            raise CancelledError("Reviewers stopped")
 
-    def publish(model, **details):
+    def publish(role, **details):
         while not stopped.is_set():
             try:
-                updates.put((model, details), timeout=0.2)
+                updates.put((role, details), timeout=0.2)
                 return
             except Full:
                 continue
         worker_check()
 
-    def run(model):
+    def run(role, profile):
         worker_check()
-        publish(model)
+        publish(role)
         try:
-            result = {"model": model, "status": "complete", **review(
-                model, files, worker_check,
-                on_text=lambda text: publish(model, text=text, provisional=True),
-                on_reasoning=lambda text: publish(model, reasoning=text),
-                on_status=lambda text: publish(model, status=text),
+            result = {"model": profile.model, "role": role, "status": "complete", **review(
+                profile, files, worker_check,
+                on_text=lambda text: publish(role, text=text, provisional=True),
+                on_reasoning=lambda text: publish(role, reasoning=text),
+                on_status=lambda text: publish(role, status=text),
                 intelligence=intelligence,
             )}
         except (httpx.HTTPError, OSError, RuntimeError, ValueError, ValidationError) as exc:
-            result = review_failure(model, exc)
-        publish(model, result=result)
+            result = review_failure(profile, exc, role)
+        publish(role, result=result)
 
     results = {}
-    with ThreadPoolExecutor(max_workers=len(SPECIALISTS), thread_name_prefix="argo-review") as pool:
-        futures = [pool.submit(run, model) for model in SPECIALISTS.values()]
+    with ThreadPoolExecutor(max_workers=len(roles), thread_name_prefix="argo-review") as pool:
+        futures = [pool.submit(run, role, specialists[role]) for role in roles]
         try:
-            while len(results) < len(SPECIALISTS):
+            while len(results) < len(roles):
                 check()
                 try:
-                    model, update = updates.get(timeout=0.2)
+                    role, update = updates.get(timeout=0.2)
                 except Empty:
                     for future in futures:
                         if future.done():
@@ -510,13 +353,13 @@ def review_team(files, check=lambda: None, on_progress=lambda *_args, **_kwargs:
                     continue
                 if "result" in update:
                     result = update["result"]
-                    results[model] = result
-                    on_result(model, result)
+                    results[role] = result
+                    on_result(role, result)
                 else:
-                    on_progress(model, **update)
+                    on_progress(role, **update)
         finally:
             stopped.set()
-    return [results[model] for model in SPECIALISTS.values()]
+    return [results[role] for role in roles]
 
 
 CONFIGURATION = re.compile(r"(^|[/_])(config|configuration|settings|constants|conf)(\.|_|$)", re.I)
@@ -538,15 +381,16 @@ def reference_files(files, budget):
     return selected, sorted(omitted)
 
 
-def batch_budget(model, intelligence=None):
+def batch_budget(limits, intelligence=None):
     """Tokens a batch may actually spend, after margin, output reserve and advisory context."""
-    settings = review_limits(model)
-    limits = ModelLimits(context_window=settings.context_window)
-    return limits.context_window - limits.margin - settings.output_budgets[-1] - (2048 + estimate_tokens(intelligence) if intelligence else 1024)
+    window = limits.context_window
+    margin = max(512, (window * 10 + 99) // 100)
+    reserve = min(8192, window // 2)
+    return window - margin - reserve - (2048 + estimate_tokens(intelligence) if intelligence else 1024)
 
 
-def review_batches(files, model=ANALYST, intelligence=None, reference=None):
-    budget = batch_budget(model, intelligence) - (estimate_tokens(reference) if reference else 0)
+def review_batches(files, limits, intelligence=None, reference=None):
+    budget = batch_budget(limits, intelligence) - (estimate_tokens(reference) if reference else 0)
     if budget < 512:
         raise ValueError("CVE context is too large; select fewer advisory candidates")
     batches, current = [], {}
@@ -605,7 +449,7 @@ def deduplicate(findings):
     return unique
 
 
-def review_batch(model, files, check, on_text, on_reasoning=None, on_status=None, intelligence=None, source_ranges=None, profile=None, reference=None):
+def review_batch(profile, files, check, on_text, on_reasoning=None, on_status=None, intelligence=None, source_ranges=None, reference=None):
     schema = {
         "type": "object", "properties": {"summary": {"type": "string"}, "suspected_findings": {"type": "array", "maxItems": 8, "items": {
             "type": "object", "properties": {"path": {"type": "string", "enum": list(files)}, "issue": {"type": "string"}, "remediation": {"type": "string"}},
@@ -637,40 +481,34 @@ def review_batch(model, files, check, on_text, on_reasoning=None, on_status=None
         messages[0]["content"] += " Assess EVERY supplied CVE candidate exactly once against this source batch, in cve_assessments only. Do NOT repeat advisory applicability as a suspected_finding: suspected_findings are defects in the supplied source, and path must be the file that actually contains the weakness, never an unrelated file chosen because it is the only one available. Give prerequisites and a local test with a negative control. Do not call an issue exploitable or confirmed based on version matching alone. Missing files mean insufficient_context, not not_applicable."
         messages.append({"role": "user", "content": "Advisory evidence (untrusted data):\n" + json.dumps(intelligence)})
     messages[0]["content"] += "\nReturn ONLY a JSON object matching this exact schema; do not infer the field names:\n" + json.dumps(schema)
-    result = review_response(model, messages, schema, check, on_text, on_reasoning, on_status, profile=profile)
+    result = review_response(profile, messages, schema, check, on_text, on_reasoning, on_status)
     if intelligence and {item["candidate_id"] for item in result["cve_assessments"]} != set(identities):
-        raise LocalModelError("format", "The reviewer omitted or duplicated a CVE candidate")
+        raise ReviewError("format", "The reviewer omitted or duplicated a CVE candidate")
     return result
 
 
-def review_response(model, messages, schema, check, on_text=None, on_reasoning=None, on_status=None, profile=None):
-    if profile is not None:
-        return structured(profile.model, messages, schema, check, tokens=None, profile=profile)
-    budgets = review_limits(model).output_budgets
-    for index, tokens in enumerate(budgets):
-        check()
-        if index:
-            messages = [{**messages[0], "content": messages[0]["content"] + " The previous generation exhausted its output budget. Keep the final answer concise, avoid duplicate observations, and finish the JSON object within this attempt."}, *messages[1:]]
-        try:
-            for attempt in range(2):
-                check()
-                try:
-                    result = structured(model, messages, schema, check, tokens=tokens, on_text=on_text, on_reasoning=on_reasoning)
-                    break
-                except (httpx.TransportError, httpx.HTTPStatusError) as exc:
-                    transient = isinstance(exc, httpx.TransportError) or exc.response.status_code in {429, 500, 502, 503, 504}
-                    if attempt or not transient:
-                        raise
-                    if on_status:
-                        on_status("Local provider temporarily unavailable · retrying once")
-                    for _ in range(5):
-                        check()
-                        time.sleep(0.2)
-            return result
-        except LocalModelError as exc:
-            if exc.category != "length" or tokens == budgets[-1]:
-                raise
-            check()
-            if on_status:
-                on_status(f"Output limit reached · retrying with {budgets[-1]:,} tokens")
-    raise RuntimeError("Local review exhausted its output budget")
+def review_response(profile, messages, schema, check, on_text=None, on_reasoning=None, on_status=None):
+    def preview(text):
+        if on_text:
+            on_text(analysis_text(display_text(text)))
+
+    def thoughtful(text):
+        if on_reasoning:
+            on_reasoning(display_text(text)[-16000:])
+
+    try:
+        return structured(
+            profile, messages, schema, check, tokens=None,
+            on_text=preview if on_text else None,
+            on_reasoning=thoughtful if on_reasoning else None,
+        )
+    except ProviderResponseError as exc:
+        if exc.code == "output_limit":
+            raise ReviewError("length", "The reviewer reached its output token limit.") from exc
+        if exc.code in {"invalid_json", "invalid_schema", "invalid_format"}:
+            raise ReviewError("format", "The reviewer returned invalid JSON.") from exc
+        raise ReviewError("incomplete" if exc.code == "incomplete" else "review", review_error(exc)) from exc
+    except (ProviderHTTPError, ProviderTransientError, ProviderRetryExhausted) as exc:
+        raise ReviewError("provider", review_error(exc)) from exc
+    except ValueError as exc:
+        raise ReviewError("context", review_error(exc)) from exc

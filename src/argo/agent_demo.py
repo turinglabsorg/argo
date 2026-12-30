@@ -1,5 +1,4 @@
 from argo.agent import run_agent
-from argo.agent_models import ANALYST, REVIEWER
 from argo.workspace import Workspace
 
 SEED = {
@@ -19,7 +18,7 @@ All data is synthetic. This lab runs only inside an offline disposable container
 TASK = """Audit and repair the owned SQLite fixture. Follow this checklist in order:
 1. Read app.py and README.md.
 2. Call mcp.read_wiki_structure for python/cpython, if available.
-3. Ask security.review with foundation, then with vulnllm, to review app.py.
+3. If specialist reviewer roles are configured, use security.review (or security.review_all) to review app.py.
 4. Run bandit.scan on the vulnerable code.
 5. Use code.edit to create ONLY tests/test_app.py. Write three pytest tests for
 app.find_user(connection, name). Each test uses sqlite3.connect(':memory:') with
@@ -65,4 +64,4 @@ def independent_validation(files, events, check):
 
 
 def demo(state_root, **options):
-    return run_agent(TASK, state_root, seed=SEED, validation=independent_validation, required_reviews=(ANALYST, REVIEWER), **options)
+    return run_agent(TASK, state_root, seed=SEED, validation=independent_validation, **options)

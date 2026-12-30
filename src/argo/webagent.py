@@ -55,7 +55,7 @@ class WebSession:
     def requests_used(self):
         return self.broker.requests
 
-    def request(self, url, method="GET", body=None, idempotency_key=None):
+    def request(self, url, method="GET", body=None, content_type=None):
         self.check()
         check_authorization(self.engagement)
         if self.origin_limit is not None:
@@ -63,14 +63,16 @@ class WebSession:
             if origin(f"{parsed.scheme}://{parsed.netloc}") != self.origin_limit:
                 raise ScopeError("Origin is outside this block's authorized origin " + self.origin_limit)
         self.broker.deadline = time.monotonic() + self.engagement.limits.max_tool_seconds
-        response = self.broker.request(clean_url(url), method=method, body=body, idempotency_key=idempotency_key)
+        response = self.broker.request(
+            clean_url(url), method=method, body=body, content_type=content_type
+        )
         body = response["body"]
         text = body[:SNIPPET_BYTES].decode("utf-8", errors="replace")
         observation = {key: value for key, value in response.items() if key != "body"}
         evidence = self.store.add(
             "web_observation", {**observation, "requests_used": self.broker.requests}
         )
-        return {
+        result = {
             "evidence_id": evidence,
             "url": response["url"],
             "method": response["method"],
@@ -82,6 +84,10 @@ class WebSession:
             "body": text,
             "body_truncated": len(body) > SNIPPET_BYTES,
         }
+        if "request_body_sha256" in response:
+            result["request_body_sha256"] = response["request_body_sha256"]
+            result["followed_redirects"] = response["followed_redirects"]
+        return result
 
     def crawl(self, url, depth=1, max_pages=5):
         if type(depth) is not int or not 0 <= depth <= MAX_DEPTH:

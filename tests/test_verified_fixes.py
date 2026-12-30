@@ -81,8 +81,7 @@ def test_controller_persists_complete_repair_and_rejects_premature_finish(tmp_pa
 
     assessment = {'decision': 'agree', 'summary': 'The real ownership tests support this scoped verdict', 'test_assessment': 'Both controls cover valid and absent identities; regression exercises cross-owner input', 'remaining_concerns': []}
     with endpoint('ollama', replies=lambda _: assessment) as (local, requests), endpoint('openai', replies=reply, metadata={'context_length': 131072}) as (coding, _):
-        monkeypatch.setattr('argo.inference.ENDPOINT', local.base_url)
-        result = run_agent('Reproduce and fix cross-owner access', tmp_path / 'runs', seed=source, coding=coding, use_mcp=False, max_steps=14, on_progress=progress, config=local_inference(local.base_url))
+        result = run_agent('Reproduce and fix cross-owner access', tmp_path / 'runs', seed=source, coordinator=coding, use_mcp=False, max_steps=14, on_progress=progress, config=local_inference(local))
     assert result['status'] == 'complete', result
     root = Path(result['report']).parent
     report = json.loads((root / 'report.json').read_text())
@@ -214,7 +213,7 @@ def test_project_suite_failure_blocks_completion_of_an_edit(tmp_path, successful
         {'action': 'finish', 'parameters': {'summary': 'Edited and tested'}},
     ]
     with endpoint('openai', replies=decisions, metadata={'context_length': 131072}) as (coding, _):
-        result = run_agent('Edit and run the installed suite', tmp_path / 'runs', coding=coding, project=project, use_mcp=False, max_steps=3)
+        result = run_agent('Edit and run the installed suite', tmp_path / 'runs', coordinator=coding, project=project, use_mcp=False, max_steps=3)
     assert result['status'] == ('complete' if successful else 'incomplete'), result
 
 
@@ -246,8 +245,8 @@ async def test_tui_displays_fixed_state_and_original_reproduction(tmp_path, monk
         details = app.query_one('#finding-detail', TextArea).text
         assert 'Runtime verification: fixed' in details
         assert 'Original failing test evidence: ' + 'a' * 64 in details
-        assert 'Qwen · finding review · agree · historical' in details
-        assert 'Qwen · fix review · agree' in details
+        assert 'Reviewer · finding review · agree · historical' in details
+        assert 'Reviewer · fix review · agree' in details
         assert 'Review evidence: ' + 'e' * 64 in details
 
 
@@ -353,6 +352,6 @@ def test_explicit_coding_context_preserves_model_capacity_and_runs_the_edit(tmp_
         return {'action': 'finish', 'parameters': {'summary': 'Updated with focused context and executed the result'}}
     seed = {'app.js': 'module.exports = 0;\n', 'helper.js': 'module.exports = 7;\n', 'unrelated.txt': marker, 'tests/argo-security/app.test.cjs': "const test = require('node:test');\nconst assert = require('node:assert/strict');\ntest('uses helper', () => assert.equal(require('../../app.js'), 7));\n"}
     with endpoint('openai', replies=reply, metadata={'context_length': 1048576}) as (coding, _):
-        result = run_agent('Use the existing helper export and run its test', tmp_path / 'runs', seed=seed, coding=coding, use_mcp=False, max_steps=3)
+        result = run_agent('Use the existing helper export and run its test', tmp_path / 'runs', seed=seed, coordinator=coding, use_mcp=False, max_steps=3)
     assert result['status'] == 'complete', result
     assert calls == 4

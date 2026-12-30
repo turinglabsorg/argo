@@ -4,14 +4,14 @@ import threading
 import time
 from pathlib import Path
 
-import httpx
 import pytest
 from jsonschema import Draft202012Validator
+from test_providers import TEST_PROFILE
 from test_providers import endpoint as provider_endpoint
 
 from argo.agent import TOOLS, action_validation_error, restore, run_agent
 from argo.agent_demo import SEED, VERIFY
-from argo.agent_models import CODER, edit, structured
+from argo.agent_models import edit, structured
 from argo.controller import Cancelled
 from argo.data.agent.remote import MCP, endpoint
 from argo.evidence import EvidenceStore, read_evidence, verify
@@ -131,7 +131,6 @@ def test_worker_unicode_wire_budget():
 
 @pytest.mark.live
 def test_agent_controller_runs_coder_changes_and_restore(tmp_path, monkeypatch):
-    monkeypatch.setattr("argo.agent.ready", lambda: None)
     requests, coder_context = [], {}
     actions = iter([
         {"tool": "code.edit", "arguments": {"paths": ["app.py", "test_app.py"], "instruction": "Create a tested addition function"}},
@@ -148,7 +147,7 @@ def test_agent_controller_runs_coder_changes_and_restore(tmp_path, monkeypatch):
         coder_context.update(kwargs)
         return {"app.py": "def add(a, b):\n    return a + b\n", "test_app.py": "from app import add\ndef test_add():\n    assert add(2, 3) == 5\n"}
     monkeypatch.setattr("argo.agent.edit", code)
-    result = run_agent("Create addition", tmp_path, use_mcp=False, max_steps=4)
+    result = run_agent("Create addition", tmp_path, coordinator=TEST_PROFILE, use_mcp=False, max_steps=4)
     assert result["status"] == "complete"
     assert result["tool_calls"] == 2
     assert coder_context["task"] == "Create addition"
@@ -164,7 +163,6 @@ def test_agent_controller_runs_coder_changes_and_restore(tmp_path, monkeypatch):
 @pytest.mark.live
 @pytest.mark.parametrize("exception", [Cancelled, KeyboardInterrupt])
 def test_agent_cancellation_removes_worker_and_preserves_report(tmp_path, monkeypatch, exception):
-    monkeypatch.setattr("argo.agent.ready", lambda: None)
     event = threading.Event()
     def progress(data):
         if data["stage"].startswith("step"):
@@ -172,7 +170,7 @@ def test_agent_cancellation_removes_worker_and_preserves_report(tmp_path, monkey
     def model(*args, **kwargs):
         raise exception("Cancellation requested")
     monkeypatch.setattr("argo.agent.structured", model)
-    result = run_agent("Create code", tmp_path, seed={"initial.py": "print(1)\n"}, use_mcp=False, cancelled=event.is_set, on_progress=progress)
+    result = run_agent("Create code", tmp_path, seed={"initial.py": "print(1)\n"}, coordinator=TEST_PROFILE, use_mcp=False, cancelled=event.is_set, on_progress=progress)
     assert result["status"] == "cancelled"
     assert restore(Path(result["report"]).parent) == {"initial.py": "print(1)\n"}
     assert Path(result["report"]).is_file()
@@ -204,18 +202,12 @@ def test_mcp_discovery_argument_policy_and_no_implicit_actions(monkeypatch):
         MCPProfile.model_validate(profile)
 
 
-def test_coder_uses_only_local_endpoint_and_validates_output(monkeypatch):
-    requests = []
-    def response(request):
-        requests.append(request)
-        return httpx.Response(200, text=json.dumps({"message": {"content": '{"value": 4}'}, "done": True}))
-    client = httpx.AsyncClient
-    monkeypatch.setattr("argo.agent_models.httpx.AsyncClient", lambda **kwargs: client(transport=httpx.MockTransport(response), **kwargs))
+def test_coder_uses_configured_endpoint_and_validates_output():
     schema = {"type": "object", "properties": {"value": {"type": "integer"}}, "required": ["value"], "additionalProperties": False}
-    assert structured(CODER, [{"role": "user", "content": "Count"}], schema) == {"value": 4}
-    assert requests[0].url.host == "127.0.0.1"
-    with pytest.raises(ValueError):
-        structured("cloud-model", [], schema)
+    with provider_endpoint("openai", replies=[{"value": 4}]) as (profile, records):
+        assert structured(profile, [{"role": "user", "content": "Count"}], schema) == {"value": 4}
+    assert records[-1]["path"].endswith("/chat/completions")
+    assert records[-1]["body"]["model"] == "custom-model"
 
 
 def test_mcp_transport_json_sse_sessions_and_callbacks(monkeypatch):
@@ -270,7 +262,7 @@ def test_coder_retries_syntax_and_unavailable_dependencies(monkeypatch):
         attempts.append(json.loads(json.dumps(messages)))
         return next(responses)
     monkeypatch.setattr("argo.agent_models.structured", respond)
-    result = edit("Use parameterized SQL", ["app.py"], {"app.py": "def find_user(connection, name):\n    return []\n"})
+    result = edit("Use parameterized SQL", ["app.py"], {"app.py": "def find_user(connection, name):\n    return []\n"}, profile=TEST_PROFILE)
     assert len(attempts) == 3
     assert "Unavailable new dependencies" in attempts[1][-1]["content"]
     assert "invalid syntax" in attempts[2][-1]["content"]
@@ -279,9 +271,8 @@ def test_coder_retries_syntax_and_unavailable_dependencies(monkeypatch):
 
 @pytest.mark.live
 def test_independent_failure_is_recorded_in_report_state_and_manifest(tmp_path, monkeypatch):
-    monkeypatch.setattr("argo.agent.ready", lambda: None)
     monkeypatch.setattr("argo.agent.structured", lambda *a, **k: {"action": "finish", "parameters": {"summary": "Model claims success"}})
-    result = run_agent("Inspect this fixture", tmp_path, seed={"app.py": "print(1)\n"}, use_mcp=False, validation=lambda *args: {"passed": False, "reason": "Independent negative control failed"})
+    result = run_agent("Inspect this fixture", tmp_path, seed={"app.py": "print(1)\n"}, coordinator=TEST_PROFILE, use_mcp=False, validation=lambda *args: {"passed": False, "reason": "Independent negative control failed"})
     assert result["status"] == "failed"
     path = Path(result["report"]).parent
     report = json.loads((path / "report.json").read_text())
@@ -305,7 +296,7 @@ def test_a_full_evidence_store_costs_the_snapshot_not_the_report(tmp_path, monke
 
         monkeypatch.setattr(EvidenceStore, "add", add)
         result = run_agent("Review the fixture", tmp_path, seed={"app.py": "value = 1\n"},
-                           coding=coding, use_mcp=False, max_steps=2)
+                           coordinator=coding, use_mcp=False, max_steps=2)
     assert result["status"] == "complete", result
     run = Path(result["report"]).parent
     report = json.loads((run / "report.json").read_text())

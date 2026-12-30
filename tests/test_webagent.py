@@ -1,3 +1,4 @@
+import ipaddress
 import json
 import socket
 import threading
@@ -11,11 +12,13 @@ import pytest
 from argo.agent import TOOLS, run_agent, web_tool_schemas
 from argo.contracts import Actions, Engagement, Limits, Scope
 from argo.evidence import EvidenceStore, read_evidence
-from argo.network import HTTPBroker, PinnedHTTP
+from argo.network import HTTPBroker, PinnedHTTP, carrier_grade_nat
+from argo.providers import CodingProfile
 from argo.scope import ScopeError, authorize
 from argo.webagent import WebSession
 
 PUBLIC = "93.184.216.34"
+FIXTURE = CodingProfile(name="Fixture", protocol="openai", base_url="http://127.0.0.1:9/v1", model="fixture")
 
 
 @contextmanager
@@ -160,6 +163,31 @@ def test_broker_refuses_metadata_and_unscoped_private_targets(monkeypatch):
     with pytest.raises(ScopeError, match="Private targets"):
         mixed.request("http://mixed.example/")
     assert metadata.requests == internal.requests == mixed.requests == 0
+
+
+def test_broker_refuses_carrier_grade_nat_resolved_from_a_name(monkeypatch):
+    answers = {
+        "cgnat.example": [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("100.95.160.100", 80))],
+        "mixed-cgnat.example": [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", (PUBLIC, 80)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("100.64.0.9", 80)),
+        ],
+    }
+    monkeypatch.setattr("argo.network.socket.getaddrinfo", lambda host, *a, **k: answers[host])
+    for name in answers:
+        broker = HTTPBroker(engage("http://" + name))
+        with pytest.raises(ScopeError, match="Carrier-grade NAT"):
+            broker.request("http://" + name + "/")
+        assert broker.requests == 0
+
+
+def test_carrier_grade_nat_covers_only_the_shared_address_block():
+    assert carrier_grade_nat(ipaddress.ip_address("100.64.0.1"))
+    assert carrier_grade_nat(ipaddress.ip_address("100.127.255.254"))
+    assert not carrier_grade_nat(ipaddress.ip_address("100.63.255.255"))
+    assert not carrier_grade_nat(ipaddress.ip_address("100.128.0.1"))
+    assert not carrier_grade_nat(ipaddress.ip_address(PUBLIC))
+    assert not carrier_grade_nat(ipaddress.ip_address("fd7a:115c:a1e0::1"))
 
 
 def test_dns_rebinding_is_refused_after_a_pinned_request(monkeypatch):
@@ -358,7 +386,7 @@ def test_agent_offers_web_tools_only_with_an_authorized_engagement(tmp_path):
         with pytest.raises(ValueError, match="Engagement loaded"):
             run_agent("Check the owned fixture", tmp_path, engagement={"id": "web-agent"}, use_mcp=False, max_steps=1)
         no_methods = engage(endpoint, methods=())
-        with pytest.raises(ValueError, match="no permitted read-only HTTP method"):
+        with pytest.raises(ValueError, match="no permitted HTTP method"):
             run_agent("Check the owned fixture", tmp_path, engagement=no_methods, use_mcp=False, max_steps=1)
 
 
@@ -402,10 +430,10 @@ def test_agent_loop_executes_scoped_web_tools_and_reports_refusals(tmp_path, mon
             return {"action": action["tool"], "parameters": action["arguments"]}
 
         monkeypatch.setattr("argo.agent.Workspace", FakeWorkspace)
-        monkeypatch.setattr("argo.agent.ready", lambda: None)
         monkeypatch.setattr("argo.agent.structured", planner)
         result = run_agent(
-            "Inspect the owned fixture", tmp_path, engagement=config, use_mcp=False, max_steps=2
+            "Inspect the owned fixture", tmp_path, engagement=config, use_mcp=False, max_steps=2,
+            coordinator=FIXTURE,
         )
         assert result["status"] == "complete", result
         root = Path(result["report"]).parent
@@ -427,7 +455,8 @@ def test_agent_loop_executes_scoped_web_tools_and_reports_refusals(tmp_path, mon
 
         monkeypatch.setattr("argo.agent.structured", refusing)
         denied = run_agent(
-            "Inspect the owned fixture", tmp_path, engagement=config, use_mcp=False, max_steps=2
+            "Inspect the owned fixture", tmp_path, engagement=config, use_mcp=False, max_steps=2,
+            coordinator=FIXTURE,
         )
         assert denied["status"] == "complete", denied
         root = Path(denied["report"]).parent

@@ -1,4 +1,4 @@
-"""Run local reviewers on owned, executable positive and negative controls."""
+"""Run configured specialist reviewers on owned, executable positive and negative controls."""
 
 import argparse
 import hashlib
@@ -7,8 +7,10 @@ import sqlite3
 import time
 from pathlib import Path
 
-from argo.agent_models import SPECIALISTS, local_model_error, review, review_team
+from argo.agent_models import review, review_error, review_team
+from argo.config import resolve
 from argo.evidence import clean, private_dir, write_private
+from argo.providers import SETTINGS
 
 SOURCES = {
     'lookup_a.py': '''def find_user(connection, name):
@@ -68,15 +70,15 @@ def verify_controls():
     return {'positive': {'lookup_a.py': 'SQL injection', 'download_a.py': 'Missing object ownership check'}, 'negative': ['lookup_b.py', 'download_b.py']}
 
 
-def evaluate(models, output, parallel=False):
+def evaluate(specialists, output, parallel=False):
     rubric = verify_controls()
     private_dir(output)
     started = time.monotonic()
-    activity = {model: {'started': None, 'first_reasoning_seconds': None, 'first_answer_seconds': None, 'reasoning_updates': 0, 'answer_updates': 0} for model in models}
+    activity = {role: {'started': None, 'first_reasoning_seconds': None, 'first_answer_seconds': None, 'reasoning_updates': 0, 'answer_updates': 0} for role in specialists}
     results = []
 
-    def progress(model, **details):
-        item = activity[model]
+    def progress(role, **details):
+        item = activity[role]
         now = time.monotonic() - started
         if item['started'] is None:
             item['started'] = now
@@ -86,26 +88,24 @@ def evaluate(models, output, parallel=False):
                 if item['first_' + label + '_seconds'] is None:
                     item['first_' + label + '_seconds'] = round(now, 2)
         if details.get('status'):
-            print(json.dumps({'model': model, 'status': details['status']}), flush=True)
+            print(json.dumps({'role': role, 'status': details['status']}), flush=True)
 
-    def completed(model, result):
-        entry = {'model': model, 'seconds': round(time.monotonic() - started - (activity[model]['started'] or 0), 2), 'activity': activity[model], 'result': result}
+    def completed(role, result):
+        entry = {'role': role, 'model': specialists[role].model, 'seconds': round(time.monotonic() - started - (activity[role]['started'] or 0), 2), 'activity': activity[role], 'result': result}
         results.append(entry)
-        write_private(output / (model.replace(':', '-') + '.json'), json.dumps(clean(entry), indent=2) + '\n')
-        print(json.dumps({'model': model, 'status': result.get('status'), 'seconds': entry['seconds'], 'findings': len(result.get('suspected_findings', []))}), flush=True)
+        write_private(output / (role + '.json'), json.dumps(clean(entry), indent=2) + '\n')
+        print(json.dumps({'role': role, 'status': result.get('status'), 'seconds': entry['seconds'], 'findings': len(result.get('suspected_findings', []))}), flush=True)
 
     if parallel:
-        if set(models) != set(SPECIALISTS.values()):
-            raise ValueError('Parallel evaluation requires the three configured reviewers')
-        review_team(SOURCES, on_progress=progress, on_result=completed)
+        review_team(specialists, SOURCES, on_progress=progress, on_result=completed)
     else:
-        for model in models:
-            progress(model, status='Loading model')
+        for role, profile in specialists.items():
+            progress(role, status='Requesting review')
             try:
-                result = {'model': model, 'status': 'complete', **review(model, SOURCES, on_text=lambda text: progress(model, text=text), on_reasoning=lambda text: progress(model, reasoning=text), on_status=lambda text: progress(model, status=text))}
+                result = {'model': profile.model, 'role': role, 'status': 'complete', **review(profile, SOURCES, on_text=lambda text, role=role: progress(role, text=text), on_reasoning=lambda text, role=role: progress(role, reasoning=text), on_status=lambda text, role=role: progress(role, status=text))}
             except Exception as exc:
-                result = {'model': model, 'status': 'failed', 'error': local_model_error(exc)}
-            completed(model, result)
+                result = {'model': profile.model, 'role': role, 'status': 'failed', 'error': review_error(exc)}
+            completed(role, result)
     report = {'seconds': round(time.monotonic() - started, 2), 'execution': 'concurrent' if parallel else 'sequential', 'source_sha256': {name: hashlib.sha256(source.encode()).hexdigest() for name, source in SOURCES.items()}, 'verified_controls': rubric, 'reviews': results, 'note': 'Four small controls in one source review. Judge issue descriptions, not just paths. This does not establish broad security accuracy.'}
     write_private(output / 'report.json', json.dumps(clean(report), indent=2) + '\n')
     return report
@@ -113,12 +113,19 @@ def evaluate(models, output, parallel=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--model', choices=[*SPECIALISTS, 'all'], required=True)
+    parser.add_argument('--role', choices=[*resolve().specialists, 'all'], required=True)
+    parser.add_argument('--settings', type=Path, default=SETTINGS)
     parser.add_argument('--output', type=Path, required=True, help='New private result directory')
     parser.add_argument('--sequential', action='store_true')
     args = parser.parse_args()
-    models = list(SPECIALISTS.values()) if args.model == 'all' else [SPECIALISTS[args.model]]
-    evaluate(models, args.output, parallel=args.model == 'all' and not args.sequential)
+    specialists = resolve(None, args.settings).specialists
+    if args.role == 'all':
+        selected = specialists
+    elif args.role in specialists:
+        selected = {args.role: specialists[args.role]}
+    else:
+        raise ValueError('Unknown specialist role: ' + args.role)
+    evaluate(selected, args.output, parallel=args.role == 'all' and not args.sequential)
 
 
 if __name__ == '__main__':

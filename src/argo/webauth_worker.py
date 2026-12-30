@@ -7,14 +7,14 @@ declared origin, and scrubbed from every byte returned to the controller.
 
 import hashlib
 import json
-from pathlib import Path
 import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 from urllib.parse import urlsplit
 
-from argo.contracts import Engagement
+from argo.contracts import SUPPORTED_HTTP_METHODS, Engagement
 from argo.network import HTTPBroker
 from argo.scope import ScopeError, origin
 from argo.webagent import clean_url
@@ -91,7 +91,7 @@ def _post_token(broker, credential, path, field, value, preview_session):
             credential.origin + path,
             "POST",
             body=json.dumps({field: value}),
-            idempotency_key=_exchange_idempotency(value),
+            content_type="application/json",
             extra_headers=({"X-Portal-Preview": preview_session} if preview_session else None),
         )
     except ScopeError:
@@ -136,7 +136,7 @@ def _exchange(broker, credential, secret, preview_session=None):
 
 
 def send(
-    engagement, credential_name, url, method, key, remaining_budget=None, body=None, idempotency_key=None
+    engagement, credential_name, url, method, key, remaining_budget=None, body=None, content_type=None
 ):
     credential = next((item for item in engagement.credential_refs if item.name == credential_name), None)
     if credential is None:
@@ -177,7 +177,7 @@ def send(
         extra_headers=header,
         header_origin=credential.origin,
         body=body,
-        idempotency_key=idempotency_key,
+        content_type=content_type,
     )
     body = response["body"]
     text = body[:SNIPPET_BYTES].decode("utf-8", errors="replace")
@@ -213,10 +213,7 @@ def main():
             raise ValueError("Credential value is empty or unavailable")
         engagement = Engagement.model_validate(data["engagement"])
         method = data.get("method", "GET")
-        if (
-            method not in {"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH"}
-            or method not in engagement.scope.http_methods
-        ):
+        if method not in SUPPORTED_HTTP_METHODS:
             raise ValueError("Method is not permitted")
         result = send(
             engagement,
@@ -225,8 +222,7 @@ def main():
             method,
             key,
             data.get("remaining_budget"),
-            data.get("body"),
-            data.get("idempotency_key"),
+            body=data.get("body"), content_type=data.get("content_type"),
         )
         reply = {"result": result}
     except ScopeError as exc:

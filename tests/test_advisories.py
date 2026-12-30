@@ -11,11 +11,8 @@ from textual.widgets import DataTable
 from argo.advisories import AdvisoryService, load_mode, review_context, save_mode
 from argo.agent import run_agent
 from argo.agent_models import (
-    ANALYST,
     MIN_SOURCE_BUDGET,
-    QWEN,
-    REVIEWER,
-    SPECIALISTS,
+    ReviewLimits,
     affordable_advisories,
     batch_budget,
     review_batches,
@@ -205,9 +202,9 @@ def test_all_reviewers_receive_verified_advisory_context(tmp_path, monkeypatch):
         return assessment(body)
 
     with endpoint("ollama", replies=reply) as (profile, _):
-        monkeypatch.setattr("argo.inference.ENDPOINT", profile.base_url)
-        result = review_team({"auth.cjs": SOURCE}, intelligence=context)
-    assert {r["model"] for r in result} == set(SPECIALISTS.values())
+        specialists = {role: profile.model_copy(update={"model": f"{role}-model"}) for role in ("analyst", "vuln", "deep")}
+        result = review_team(specialists, {"auth.cjs": SOURCE}, intelligence=context)
+    assert {r["model"] for r in result} == {f"{role}-model" for role in ("analyst", "vuln", "deep")}
     assert all(r["status"] == "complete" and r["cve_assessments"] for r in result)
     assert all(CVE in json.dumps(body["messages"]) for body in requests)
     with pytest.raises(ValueError, match="candidate IDs"):
@@ -249,8 +246,7 @@ def test_coordinator_cve_lookup_review_runtime_evidence_and_saved_findings(tmp_p
                 test_evidence = path.stem
 
     with intelligence_server(monkeypatch), endpoint("ollama", replies=assessment) as (local, _), endpoint("openai", replies=coding_reply, metadata={"context_length": 131072}) as (coding, _):
-        monkeypatch.setattr("argo.inference.ENDPOINT", local.base_url)
-        result = run_agent("Audit this Node project and check CVE applicability", tmp_path / "runs", seed={"package-lock.json": LOCK, "auth.cjs": SOURCE, "tests/argo-security/controls.test.cjs": "const test = require('node:test'); const assert = require('node:assert/strict'); test('owned negative control', () => assert.equal(1,1));"}, coding=coding, use_mcp=False, intelligence_mode="connected", on_progress=progress, max_steps=5, config=local_inference(local.base_url))
+        result = run_agent("Audit this Node project and check CVE applicability", tmp_path / "runs", seed={"package-lock.json": LOCK, "auth.cjs": SOURCE, "tests/argo-security/controls.test.cjs": "const test = require('node:test'); const assert = require('node:assert/strict'); test('owned negative control', () => assert.equal(1,1));"}, coordinator=coding, use_mcp=False, intelligence_mode="connected", on_progress=progress, max_steps=5, config=local_inference(local))
     path = Path(result["report"]).parent
     report = json.loads((path / "report.json").read_text())
     candidate = next(f for f in report["findings"] if f["rule"] == "agent.cve")
@@ -259,7 +255,7 @@ def test_coordinator_cve_lookup_review_runtime_evidence_and_saved_findings(tmp_p
     assert any("Runtime verification unresolved" in gap for gap in report["coverage_gaps"])
     assert candidate["status"] == "suspected" and len(candidate["assessments"]) == 3
     assert "Runtime evidence attached" in candidate["validation"]
-    assert {r["model"] for r in candidate["assessments"]} == set(SPECIALISTS.values())
+    assert {r["model"] for r in candidate["assessments"]} == set(report["models"]["specialists"].values())
     assert all(read_evidence(path, r["evidence_id"])["kind"] == "agent_tool" for r in candidate["assessments"])
     assert verify(path)["status"] == "verified"
 
@@ -290,29 +286,29 @@ def advisory_set(count):
             "note": "Advisory candidates for the reviewed paths"}
 
 
-@pytest.mark.parametrize("model", [QWEN, ANALYST, REVIEWER])
-def test_each_reviewer_carries_the_advisories_its_window_affords(model):
+@pytest.mark.parametrize("limits", [ReviewLimits(16384), ReviewLimits(32768)])
+def test_each_reviewer_carries_the_advisories_its_window_affords(limits):
     """Advisory text and source spend the same window: a reviewer keeps room to read the code."""
     intelligence = advisory_set(6)
-    carried, omitted = affordable_advisories(model, intelligence)
+    carried, omitted = affordable_advisories(limits, intelligence)
     kept = carried["advisories"]
     assert 0 < len(kept) <= 6
-    assert batch_budget(model, carried) >= MIN_SOURCE_BUDGET
+    assert batch_budget(limits, carried) >= MIN_SOURCE_BUDGET
     assert [item["id"] for item in kept] == [item["id"] for item in intelligence["advisories"][:len(kept)]]
     assert omitted == sorted(item["id"] for item in intelligence["advisories"][len(kept):])
     assert len(kept) + len(omitted) == 6
-    assert affordable_advisories(model, None) == (None, [])
-    assert affordable_advisories(model, {"advisories": []}) == ({"advisories": []}, [])
+    assert affordable_advisories(limits, None) == (None, [])
+    assert affordable_advisories(limits, {"advisories": []}) == ({"advisories": []}, [])
 
 
 def test_a_wider_reviewer_carries_strictly_more_advisories():
     intelligence = advisory_set(6)
-    wide, _ = affordable_advisories(QWEN, intelligence)
-    narrow, omitted = affordable_advisories(ANALYST, intelligence)
+    wide, _ = affordable_advisories(ReviewLimits(32768), intelligence)
+    narrow, omitted = affordable_advisories(ReviewLimits(16384), intelligence)
     assert len(wide["advisories"]) > len(narrow["advisories"]) and omitted
-    assert review_batches({"app.py": "value = 1\n"}, ANALYST, narrow)
+    assert review_batches({"app.py": "value = 1\n"}, ReviewLimits(16384), narrow)
     with pytest.raises(ValueError, match="CVE context is too large"):
-        review_batches({"app.py": "value = 1\n"}, ANALYST, intelligence)
+        review_batches({"app.py": "value = 1\n"}, ReviewLimits(16384), intelligence)
 
 
 @pytest.mark.live
@@ -348,11 +344,10 @@ def test_a_second_review_of_the_same_paths_covers_the_remaining_candidates(tmp_p
     with intelligence_server(monkeypatch, vulnerable=(("jsonwebtoken", "8.5.1"), ("lodash", "4.17.15"))), \
          endpoint("ollama", replies=assessment) as (local, _), \
          endpoint("openai", replies=coding_reply, metadata={"context_length": 131072}) as (coding, _):
-        monkeypatch.setattr("argo.inference.ENDPOINT", local.base_url)
         result = run_agent("Audit this Node project and check CVE applicability", tmp_path / "runs",
-                           seed={"package-lock.json": lock, "auth.cjs": SOURCE}, coding=coding, use_mcp=False,
+                           seed={"package-lock.json": lock, "auth.cjs": SOURCE}, coordinator=coding, use_mcp=False,
                            intelligence_mode="connected", on_progress=progress, max_steps=4,
-                           config=local_inference(local.base_url))
+                           config=local_inference(local))
     run = Path(result["report"]).parent
     report = json.loads((run / "report.json").read_text())
     assert len(candidates) == 2

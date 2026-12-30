@@ -8,10 +8,13 @@ import pytest
 
 from argo.contracts import Disclosure, Intelligence
 from argo.evidence import EvidenceStore
-from argo.inference import analyze, local_models
+from argo.inference import analyze
 from argo.intelligence import IntelligenceClient
+from argo.providers import CodingProfile
 from argo.sandbox import command, scan_snapshot
 from argo.scanners import finding
+
+PROFILE = CodingProfile(name="fixture", protocol="ollama", base_url="http://unused.invalid", model="argo-foundation-sec:8b")
 
 
 def mock_http(monkeypatch, handler):
@@ -109,10 +112,10 @@ def test_model_schema_rejects_injected_tools_and_unknown_evidence(monkeypatch):
         )
 
     mock_http(monkeypatch, handler)
-    result = analyze("argo-foundation-sec:8b", [item], 1)
+    result = analyze(PROFILE, [item], 1)
     assert result["status"] == "partial"
     assert result["proposals"] == []
-    assert len(calls) == 3
+    assert len([body for body in calls if "messages" in body]) == 3
 
 
 def test_valid_cyber_model_proposal_is_evidence_bound(monkeypatch):
@@ -149,29 +152,9 @@ def test_valid_cyber_model_proposal_is_evidence_bound(monkeypatch):
         )
 
     mock_http(monkeypatch, handler)
-    result = analyze("argo-foundation-sec:8b", [item], 1)
+    result = analyze(PROFILE, [item], 1)
     assert result["status"] == "complete"
     assert result["proposals"][0]["evidence_ids"] == item.evidence_ids
-
-
-def test_cloud_alias_filtered_even_when_named_like_local_model(monkeypatch):
-    mock_http(
-        monkeypatch,
-        lambda request: httpx.Response(
-            200,
-            json={
-                "models": [
-                    {
-                        "name": "argo-foundation-sec:8b",
-                        "remote_host": "https://ollama.com",
-                        "size": 5000000,
-                        "details": {"format": "gguf"},
-                    }
-                ]
-            },
-        ),
-    )
-    assert local_models() == []
 
 
 def test_command_cancellation_stops_child():
@@ -251,4 +234,4 @@ def test_model_stream_budget_allows_protocol_envelopes(monkeypatch):
         return httpx.Response(200, text=content)
 
     mock_http(monkeypatch, handler)
-    assert analyze("argo-foundation-sec:8b", [item], 1)["status"] == "complete"
+    assert analyze(PROFILE, [item], 1)["status"] == "complete"

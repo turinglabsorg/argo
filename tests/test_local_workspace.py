@@ -7,10 +7,15 @@ import pytest
 
 from argo.agent import run_agent
 from argo.cli import main
+from argo.config import Resolved
 from argo.contracts import Actions, Engagement, Scope
 from argo.evidence import EvidenceStore
+from argo.providers import CodingProfile
 from argo.scope import normalize, save
 from argo.workspace import local_run_directory
+
+FIXTURE = CodingProfile(name="Fixture", protocol="openai", base_url="http://127.0.0.1:9/v1", model="fixture")
+CONFIG = Resolved(coordinator=FIXTURE, coder=FIXTURE)
 
 
 def test_local_run_directory_lives_under_untracked_argo_tree(tmp_path):
@@ -98,10 +103,9 @@ def test_cli_engagement_defaults_to_local_workspace(tmp_path, monkeypatch):
 
 def test_run_agent_keeps_report_and_project_inside_local_run(tmp_path, monkeypatch):
     state_root, run_id, workspace = local_run_directory(tmp_path / ".argo", "ragusapass")
-    monkeypatch.setattr("argo.agent.ready", lambda: None)
     result = run_agent(
         "Inspect this fixture", state_root, project=workspace, run_id=run_id,
-        use_mcp=False, max_steps=1, skip_local_reviews=True,
+        use_mcp=False, max_steps=1, skip_reviews=True, config=CONFIG,
     )
     run_dir = state_root / run_id
     assert result["run_id"] == run_id

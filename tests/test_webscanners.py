@@ -509,6 +509,8 @@ def test_live_nuclei_scan_exits_only_through_broker(tmp_path):
         assert not any(item["path"].endswith("/logout") for item in result["findings"])
         stored = read_evidence(session.store.path, result["evidence_id"])
         assert stored["data"]["image"].endswith("@sha256:d76713284ad05000fe3450beb63e3eb57f082d25756b6c9ca451e6d9bd7543fc")
+        assert stored["data"]["denied_requests"] >= 1 and stored["data"]["truncated_denials"] is False
+        assert any(item["target"].endswith("/logout") for item in stored["data"]["denials"]), stored["data"]["denials"]
 
 
 @pytest.mark.live
@@ -695,3 +697,288 @@ def test_scan_web_rejects_subset_for_zap_and_reports_timeout(tmp_path, monkeypat
         assert result["status"] == "failed" and result["findings"] == []
         assert any("tool deadline" in gap and "exit 2" in gap for gap in result["gaps"])
         assert any("limited to curated templates under http" in gap for gap in result["gaps"])
+
+
+def test_broker_denial_report_keeps_redacted_routes_with_their_reason():
+    from argo import webscanners
+
+    proxy = BrokerProxy(HTTPBroker(engage("http://127.0.0.1:1")))
+    proxy.record_denial("GET", "http://127.0.0.1:1/a", "Noncanonical request path")
+    proxy.record_denial("GET", "http://127.0.0.1:1/a", "Noncanonical request path")
+    proxy.record_denial("POST", "http://127.0.0.1:1/b", "Noncanonical request path")
+    proxy.record_denial("CONNECT", "example.com:443", "HTTPS origin is outside the authorized scope")
+    proxy.record_denial("GET", "http://127.0.0.1:1/c?token=secret-value", "Request rejected")
+    denials, denied = proxy.denial_report()
+    assert denied == 5 and len(denials) == 5
+    assert all(set(item) == {"method", "target", "reason"} for item in denials)
+    assert not any("secret-value" in item["target"] for item in denials)
+    gap = webscanners._denial_gap("nuclei", denied, denials)
+    assert "5 scanner request(s) refused by the broker" in gap
+    assert '2 target(s): "Noncanonical request path"' in gap
+    assert '1 target(s): "HTTPS origin is outside the authorized scope"' in gap
+    assert "refused routes were not tested" in gap
+    assert "lower bounds" not in gap
+
+
+def test_denial_gap_flags_a_truncated_refusal_list():
+    from argo import webproxy, webscanners
+
+    proxy = BrokerProxy(HTTPBroker(engage("http://127.0.0.1:1")))
+    for index in range(60):
+        proxy.record_denial("GET", f"http://127.0.0.1:1/p{index}", "Noncanonical request path")
+    denials, denied = proxy.denial_report()
+    assert denied == 60 and len(denials) == webproxy.MAX_DENIALS
+    gap = webscanners._denial_gap("nuclei", denied, denials)
+    assert "60 scanner request(s) refused by the broker" in gap
+    assert f"keeps the first {webproxy.MAX_DENIALS} of 60" in gap
+    assert "lower bounds" in gap
+
+
+def test_denial_gap_bounds_the_listed_reasons():
+    from argo import webscanners
+
+    denials = [
+        {"method": "GET", "target": f"/p{index}", "reason": f"reason {index}"} for index in range(9)
+    ]
+    gap = webscanners._denial_gap("zap", 12, denials)
+    assert gap.count(': "reason ') == webscanners.DENIAL_REASONS_LISTED
+    assert "4 more reason(s) covering 4 target(s)" in gap
+
+
+def test_web_scan_evidence_carries_the_refused_routes(tmp_path):
+    from argo import webscanners
+
+    store = EvidenceStore(tmp_path / "state", "web-scanners", "a" * 64, 60)
+    broker = HTTPBroker(engage("http://127.0.0.1:1"))
+    denials = [
+        {"method": "GET", "target": "http://127.0.0.1:1/logout", "reason": "Path is excluded by the engagement"},
+        {"method": "POST", "target": "http://127.0.0.1:1/", "reason": "HTTP method is not permitted by the engagement"},
+    ]
+    result = webscanners._finish(
+        store, "nuclei", "http://127.0.0.1:1", "scanner@sha256:" + "b" * 64, "completed", None, [],
+        [], [], broker, 0, len(denials), denials,
+    )
+    stored = read_evidence(store.path, result["evidence_id"])["data"]
+    assert stored["denied_requests"] == 2
+    assert stored["denials"] == denials
+    assert stored["truncated_denials"] is False
+    truncated = webscanners._finish(
+        store, "zap", "http://127.0.0.1:1", "scanner@sha256:" + "b" * 64, "failed", None, [],
+        [], [], broker, 0, 60, denials,
+    )
+    stored = read_evidence(store.path, truncated["evidence_id"])["data"]
+    assert stored["truncated_denials"] is True
+    assert stored["denied_requests"] == 60 and len(stored["denials"]) == 2
+
+
+def test_running_proxy_denials_reach_the_web_scan_evidence(tmp_path):
+    from argo import webscanners
+
+    with target() as endpoint:
+        session = make_session(tmp_path, endpoint)
+        broker = HTTPBroker(session.engagement)
+        proxy = BrokerProxy(broker).start()
+        try:
+            for method, url in (
+                ("GET", endpoint + "/deep"),
+                ("GET", endpoint + "/logout"),
+                ("POST", endpoint + "/"),
+                ("CONNECT", "example.com:443"),
+            ):
+                connection = http.client.HTTPConnection(proxy.host, proxy.port, timeout=10)
+                connection.request(method, url)
+                connection.getresponse().read()
+                connection.close()
+            denials, denied = proxy.denial_report()
+            assert denied == 3 and len(denials) == 3
+            gaps = [webscanners._denial_gap("zap", denied, denials)]
+            result = webscanners._finish(
+                session.store, "zap", endpoint + "/", "scanner@sha256:" + "b" * 64, "completed", None,
+                gaps, [], [], broker, 0, denied, denials,
+            )
+            stored = read_evidence(session.store.path, result["evidence_id"])["data"]
+        finally:
+            proxy.stop()
+    assert stored["denied_requests"] == 3 and stored["truncated_denials"] is False
+    refused_targets = {item["target"] for item in stored["denials"]}
+    assert any(item.endswith("/logout") for item in refused_targets)
+    assert "example.com:443" in refused_targets
+    reasons = {item["reason"] for item in stored["denials"]}
+    assert len(reasons) == 3
+    assert "3 target(s):" not in gaps[0] and gaps[0].count('target(s): "') == 3
+
+
+@pytest.mark.live
+def test_live_nuclei_scan_completes_each_template_family(tmp_path):
+    with target() as endpoint:
+        session = make_session(tmp_path, endpoint, seconds=120, budget=400)
+        directory, manifest = template_families_fixture(tmp_path)
+        result = scan_web("nuclei", session, endpoint + "/", templates=directory, template_manifest=manifest)
+        assert result["status"] == "completed", result["gaps"]
+        assert any("2 of 2 template families completed in this block" in gap for gap in result["gaps"])
+        assert {item["rule"] for item in result["findings"]} == {
+            "nuclei.argo-fixture-exposure", "nuclei.argo-fixture-config",
+        }
+        stored = read_evidence(session.store.path, result["evidence_id"])["data"]
+        families = stored["templates"]["families"]
+        assert [item["subset"] for item in families] == ["http/exposures", "http/misconfiguration"]
+        assert all(item["outcome"] == "complete" for item in families)
+
+
+def template_families_fixture(tmp_path):
+    directory = tmp_path / "templates"
+    bodies = {
+        "http/exposures/argo-fixture-exposure.yaml": "exposure",
+        "http/misconfiguration/argo-fixture-config.yaml": "config",
+    }
+    entries, lines = [], ""
+    for name, token in bodies.items():
+        path = directory / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            f"id: argo-fixture-{token}\n"
+            "info:\n"
+            f"  name: Fixture {token} marker\n"
+            "  author: argo-fixture\n"
+            "  severity: low\n"
+            "  description: Fixture template for the Argo family split test.\n"
+            "  remediation: Fixture remediation.\n"
+            "  classification:\n"
+            "    cwe-id: CWE-200\n"
+            "http:\n"
+            "  - method: GET\n"
+            "    path:\n"
+            "      - '{{BaseURL}}/deep'\n"
+            "    matchers:\n"
+            "      - type: word\n"
+            "        words:\n"
+            "          - 'deep leaf'\n"
+        )
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        entries.append({"path": name, "sha256": digest, "size_bytes": path.stat().st_size})
+        lines += f"{digest}  {name}\n"
+    manifest = {
+        "templates": {
+            "source": {"repo": "https://example.invalid/templates", "commit": "0" * 40},
+            "aggregate_sha256": hashlib.sha256(lines.encode()).hexdigest(),
+            "files": entries,
+        }
+    }
+    manifest_path = tmp_path / "templates.lock.json"
+    manifest_path.write_text(json.dumps(manifest))
+    return directory, manifest_path
+
+
+def family_docker(tmp_path, endpoint, exit_for_family=None):
+    log = tmp_path / "docker.log"
+    fake = tmp_path / "fake-docker-families"
+    fail = (
+        f'    if [ "$token" = "{exit_for_family}" ]; then exit 3; fi\n' if exit_for_family else ""
+    )
+    fake.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "$*" >> {log}\n'
+        'case "$1 $2" in\n'
+        "  'network create') exit 0;;\n"
+        "  'network inspect') echo 127.0.0.1; exit 0;;\n"
+        "  'network rm') exit 0;;\n"
+        "esac\n"
+        'case "$1" in\n'
+        "  run)\n"
+        '    prev=""; family=""; proxyurl=""\n'
+        '    for arg in "$@"; do\n'
+        '      if [ "$prev" = "-t" ]; then family="$arg"; fi\n'
+        '      if [ "$prev" = "-proxy" ]; then proxyurl="$arg"; fi\n'
+        '      prev="$arg"\n'
+        "    done\n"
+        '    token=$(basename "$family")\n'
+        + fail +
+        '    curl -s -o /dev/null -x "$proxyurl" "' + endpoint + '/deep" || true\n'
+        '    curl -s -o /dev/null -x "$proxyurl" "' + endpoint + '/logout" || true\n'
+        "    printf '{\"template-id\":\"argo-fixture-%s\",\"info\":{\"name\":\"Fixture %s marker\","
+        "\"severity\":\"low\"},\"matched-at\":\"" + endpoint + "/deep\"}\n' \"$token\" \"$token\"\n"
+        "    ;;\n"
+        "esac\n"
+        "exit 0\n"
+    )
+    fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+    return fake, log
+
+
+def test_nuclei_scan_plans_one_template_family_per_run(tmp_path, monkeypatch):
+    from argo import webscanners
+
+    with target() as endpoint:
+        session = make_session(tmp_path, endpoint, seconds=60, budget=200)
+        directory, manifest = template_families_fixture(tmp_path)
+        fake, log = family_docker(tmp_path, endpoint)
+        monkeypatch.setattr(webscanners, "_docker_desktop", lambda docker: False)
+        result = scan_web(
+            "nuclei", session, endpoint + "/deep", docker=str(fake),
+            templates=directory, template_manifest=manifest,
+        )
+        runs = [line for line in log.read_text().splitlines() if line.startswith("run ")]
+        assert result["status"] == "completed", result["gaps"]
+        assert len(runs) == 2, runs
+        assert "-t /templates/http/exposures" in runs[0]
+        assert "-t /templates/http/misconfiguration" in runs[1]
+        assert sorted(item["rule"] for item in result["findings"]) == [
+            "nuclei.argo-fixture-exposures", "nuclei.argo-fixture-misconfiguration",
+        ]
+        assert any("2 of 2 template families completed in this block" in gap for gap in result["gaps"])
+        assert any("refused by the broker" in gap for gap in result["gaps"]), result["gaps"]
+        stored = read_evidence(session.store.path, result["evidence_id"])["data"]
+        families = stored["templates"]["families"]
+        assert [item["subset"] for item in families] == ["http/exposures", "http/misconfiguration"]
+        assert all(item["outcome"] == "complete" for item in families)
+        assert all(item["timeout"] >= webscanners.NUCLEI_MIN_FAMILY_SECONDS for item in families)
+        assert families[0]["timeout"] <= 60
+        assert stored["denied_requests"] == 2, stored["denials"]
+        assert all(item["target"].endswith("/logout") for item in stored["denials"])
+
+
+def test_nuclei_scan_declares_a_family_it_could_not_reach(tmp_path, monkeypatch):
+    from argo import webscanners
+
+    with target() as endpoint:
+        session = make_session(tmp_path, endpoint, seconds=20, budget=200)
+        directory, manifest = template_families_fixture(tmp_path)
+        fake, log = family_docker(tmp_path, endpoint)
+        monkeypatch.setattr(webscanners, "_docker_desktop", lambda docker: False)
+        result = scan_web(
+            "nuclei", session, endpoint + "/deep", docker=str(fake),
+            templates=directory, template_manifest=manifest,
+        )
+        assert not [line for line in log.read_text().splitlines() if line.startswith("run ")]
+        assert result["status"] == "failed" and result["findings"] == []
+        assert sum("was not run" in gap for gap in result["gaps"]) == 2
+        assert any("0 of 2 template families completed" in gap for gap in result["gaps"])
+
+
+def test_nuclei_family_failure_keeps_the_other_family_gap_separate(tmp_path, monkeypatch):
+    from argo import webscanners
+
+    with target() as endpoint:
+        session = make_session(tmp_path, endpoint, seconds=60, budget=200)
+        directory, manifest = template_families_fixture(tmp_path)
+        fake, log = family_docker(tmp_path, endpoint, exit_for_family="exposures")
+        monkeypatch.setattr(webscanners, "_docker_desktop", lambda docker: False)
+        result = scan_web(
+            "nuclei", session, endpoint + "/deep", docker=str(fake),
+            templates=directory, template_manifest=manifest,
+        )
+        assert result["status"] == "failed"
+        assert any("the http/exposures template family failed (exit 3" in gap for gap in result["gaps"])
+        stored = read_evidence(session.store.path, result["evidence_id"])["data"]
+        outcomes = {item["subset"]: item["outcome"] for item in stored["templates"]["families"]}
+        assert outcomes == {"http/exposures": "failed", "http/misconfiguration": "complete"}
+
+
+def test_template_families_refuses_to_split_an_unmapped_layout(tmp_path):
+    from argo import webscanners
+
+    directory, manifest = template_fixture(tmp_path)
+    assert webscanners._template_families(manifest) == [{"subset": None, "templates": 1}]
+    families = webscanners._template_families()
+    assert [item["subset"] for item in families] == ["http/exposures", "http/miscellaneous", "http/misconfiguration"]
+    assert sum(item["templates"] for item in families) == 517

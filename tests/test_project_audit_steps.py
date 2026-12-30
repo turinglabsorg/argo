@@ -19,7 +19,7 @@ def test_project_inventory_can_be_read_before_findings_without_overriding_explic
     actions.append({"action": "finish", "parameters": {"summary": "All fixture files were read; no security coverage claim."}})
     with endpoint("openai", replies=actions, metadata={"context_length": 131072}) as (coding, _):
         result = run_agent("Read the complete owned project inventory", tmp_path / "runs", project=project,
-                           coding=coding, use_mcp=False, max_steps=explicit)
+                           coordinator=coding, use_mcp=False, max_steps=explicit)
     report = json.loads((Path(result["report"]).parent / "report.json").read_text())
     assert result["status"] == ("complete" if explicit is None else "incomplete")
     assert sum(event["tool"] == "workspace.read" for event in report["tools"]) == (26 if explicit is None else explicit)

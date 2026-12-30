@@ -83,8 +83,7 @@ def test_controller_creates_runs_and_interprets_real_controls(tmp_path, monkeypa
 
     assessment = {"decision": "agree", "summary": "The runtime evidence supports the proposed scoped verdict", "test_assessment": "Real application behavior with positive/negative controls", "remaining_concerns": []}
     with endpoint("ollama", replies=lambda _: assessment) as (local, _), endpoint("openai", replies=respond) as (coding, _):
-        monkeypatch.setattr("argo.inference.ENDPOINT", local.base_url)
-        result = run_agent("Assess the suspected cross-owner bug, create and execute tests; do not fix source", tmp_path / "runs", seed=source, coding=coding, use_mcp=False, on_progress=progress, max_steps=8, config=local_inference(local.base_url))
+        result = run_agent("Assess the suspected cross-owner bug, create and execute tests; do not fix source", tmp_path / "runs", seed=source, coordinator=coding, use_mcp=False, on_progress=progress, max_steps=8, config=local_inference(local))
     assert result["status"] == "complete", result
     path = Path(result["report"]).parent
     report = json.loads((path / "report.json").read_text())
@@ -231,7 +230,7 @@ def test_queue_cannot_disappear_on_finish_and_blocker_remains_incomplete(tmp_pat
 
     observations = {"findings": [{"path": "app.py", "title": "First hypothesis"}, {"path": "app.py", "title": "Second hypothesis"}]}
     with endpoint("openai", replies=response) as (coding, _):
-        result = run_agent("Review fixture hypotheses", tmp_path, seed={"app.py": "value = 1", "observations.py": "import json\nprint(" + repr(json.dumps(observations)) + ")"}, coding=coding, use_mcp=False, max_steps=5)
+        result = run_agent("Review fixture hypotheses", tmp_path, seed={"app.py": "value = 1", "observations.py": "import json\nprint(" + repr(json.dumps(observations)) + ")"}, coordinator=coding, use_mcp=False, max_steps=5)
     assert result["status"] == "incomplete"
     report = json.loads((Path(result["report"]).parent / "report.json").read_text())
     assert report["finding_verification"]["counts"] == {"inconclusive": 2}

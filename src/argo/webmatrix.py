@@ -32,8 +32,8 @@ def run_matrix(session):
     for item in engagement.authorization_matrix:
         url = item.origin + item.path
         try:
-            idempotency_key = f"matrix-{item.id}" if item.method in {"POST", "PUT", "PATCH"} else None
-            response, _ = fetch(session, item.role, item.method, url, body=item.body, idempotency_key=idempotency_key)
+            content_type = "application/json" if item.body else None
+            response, _ = fetch(session, item.role, item.method, url, body=item.body, content_type=content_type)
         except (ScopeError, OSError, ValueError) as exc:
             message = redact(str(exc))[:200]
             gaps.append(f"matrix {item.id}: {message}")
