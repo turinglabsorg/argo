@@ -22,6 +22,22 @@ SCHEMA = {"type": "object", "properties": {"ok": {"const": True}}, "required": [
 
 TEST_PROFILE = CodingProfile(name="Test endpoint", protocol="openai", base_url="http://127.0.0.1:9/v1", model="test-model")
 
+SERVED_PORTS = set()
+
+
+def bound_server(handler):
+    """A loopback server on a port this session never served an endpoint on.
+
+    Provider limits are cached per address and port. A recycled port would hand a later
+    endpoint the context window of the server that answered there before it.
+    """
+    while True:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        if server.server_port not in SERVED_PORTS:
+            SERVED_PORTS.add(server.server_port)
+            return server
+        server.server_close()
+
 
 def local_inference(profile, specialists=None):
     """run_agent resolves its own configuration, so a fake endpoint must arrive as configuration."""
@@ -94,7 +110,7 @@ def endpoint(protocol, replies=None, status=200, json_response=False, reasoning_
                 if protocol == "openai":
                     self.wfile.write(b"data: [DONE]\n\n")
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = bound_server(Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
