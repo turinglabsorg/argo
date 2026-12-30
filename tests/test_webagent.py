@@ -386,7 +386,7 @@ def test_agent_offers_web_tools_only_with_an_authorized_engagement(tmp_path):
         with pytest.raises(ValueError, match="Engagement loaded"):
             run_agent("Check the owned fixture", tmp_path, engagement={"id": "web-agent"}, use_mcp=False, max_steps=1)
         no_methods = engage(endpoint, methods=())
-        with pytest.raises(ValueError, match="no permitted read-only HTTP method"):
+        with pytest.raises(ValueError, match="no permitted HTTP method"):
             run_agent("Check the owned fixture", tmp_path, engagement=no_methods, use_mcp=False, max_steps=1)
 
 

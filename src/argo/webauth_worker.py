@@ -12,7 +12,7 @@ import sys
 import time
 from urllib.parse import urlsplit
 
-from argo.contracts import Engagement
+from argo.contracts import SUPPORTED_HTTP_METHODS, Engagement
 from argo.network import HTTPBroker
 from argo.scope import ScopeError, origin
 from argo.webagent import clean_url
@@ -21,7 +21,7 @@ SNIPPET_BYTES = 8192
 MAX_INPUT_BYTES = 1024 * 1024
 
 
-def send(engagement, credential_name, url, method, key, remaining_budget=None):
+def send(engagement, credential_name, url, method, key, remaining_budget=None, body=None, content_type=None):
     credential = next((item for item in engagement.credential_refs if item.name == credential_name), None)
     if credential is None:
         raise ScopeError("Unknown credential reference")
@@ -40,7 +40,8 @@ def send(engagement, credential_name, url, method, key, remaining_budget=None):
             offset = total - remaining_budget
             broker.requests = offset
     response = broker.request(
-        target, method, extra_headers={credential.header: value}, header_origin=credential.origin
+        target, method, extra_headers={credential.header: value}, header_origin=credential.origin,
+        body=body, content_type=content_type,
     )
     body = response["body"]
     text = body[:SNIPPET_BYTES].decode("utf-8", errors="replace")
@@ -75,9 +76,12 @@ def main():
             raise ValueError("Credential value is empty or unavailable")
         engagement = Engagement.model_validate(data["engagement"])
         method = data.get("method", "GET")
-        if method not in {"GET", "HEAD", "OPTIONS"}:
+        if method not in SUPPORTED_HTTP_METHODS:
             raise ValueError("Method is not permitted")
-        result = send(engagement, str(data["credential"]), str(data["url"]), method, key, data.get("remaining_budget"))
+        result = send(
+            engagement, str(data["credential"]), str(data["url"]), method, key, data.get("remaining_budget"),
+            body=data.get("body"), content_type=data.get("content_type"),
+        )
         reply = {"result": result}
     except ScopeError as exc:
         reply = {"error": str(exc)}

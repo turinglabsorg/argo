@@ -62,7 +62,7 @@ Complete one vertical demo across M0–M3 before expanding the tool catalog.
 
 ## M4 — First operator-selected staging engagement
 
-Configure a real target provided by the operator. Authenticated API testing uses named test-account credentials and an explicit role/object authorization matrix (`web.matrix`, read-only methods). Add the restricted Nmap connect adapter only after its independent IP/port network boundary passes integration tests.
+Configure a real target provided by the operator. Authenticated API testing uses named test-account credentials and an explicit role/object authorization matrix (`web.matrix`, declared methods). Add the restricted Nmap connect adapter only after its independent IP/port network boundary passes integration tests.
 
 Acceptance:
 

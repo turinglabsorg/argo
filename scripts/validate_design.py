@@ -25,6 +25,7 @@ def main():
         ("unsupported scheme", ("scope", "web_origins"), ["file:///etc/hosts"]),
         ("invalid port", ("scope", "network_ports"), [65536]),
         ("unsupported method", ("scope", "http_methods"), ["CONNECT"]),
+        ("destructive method", ("scope", "http_methods"), ["POST", "DELETE"]),
         ("offline provider", ("intelligence", "providers"), ["nvd"]),
         ("offline disclosure", ("intelligence", "disclosure", "cve_ids"), True),
         ("target disclosure", ("intelligence", "disclosure", "target_identifiers"), True),
