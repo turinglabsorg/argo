@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import urljoin, urlsplit
 
-from argo.contracts import Engagement
+from argo.contracts import SUPPORTED_HTTP_METHODS, WRITE_METHODS, Engagement
 from argo.scope import ScopeError, check_authorization, check_path, origin
 
 MANAGEMENT_PORTS = {22, 2375, 2376, 11434}
@@ -36,7 +36,9 @@ BACKOFF_BASE_SECONDS = 1.0
 BACKOFF_MAX_WAIT = 30.0
 BACKOFF_CLEAN_RESPONSES = 20
 BACKOFF_IDLE_SECONDS = 30.0
-PERMITTED_METHODS = {"GET", "HEAD", "OPTIONS"}
+PERMITTED_METHODS = set(SUPPORTED_HTTP_METHODS)
+REQUEST_CONTENT_TYPES = {"application/json", "application/x-www-form-urlencoded", "text/plain"}
+MAX_REQUEST_BODY = 8192
 EVIDENCE_HEADERS = {
     "cache-control",
     "content-type",
@@ -166,9 +168,31 @@ class HTTPBroker:
     def request(
         self, url: str, method: str = "GET", redirects: int = 3, cors_probe=False, retries: int = 1,
         extra_headers: dict | None = None, header_origin: str | None = None,
+        body: str | bytes | None = None, content_type: str | None = None,
     ) -> dict:
         self.check()
         check_authorization(self.engagement)
+        write = method in WRITE_METHODS
+        payload = None
+        if body is not None:
+            if not write:
+                raise ScopeError("A request body requires a non-destructive write method")
+            if isinstance(body, str):
+                payload = body.encode("utf-8")
+            elif isinstance(body, bytes):
+                payload = body
+            else:
+                raise ScopeError("Request body must be text")
+            if len(payload) > MAX_REQUEST_BODY:
+                raise ScopeError("Request body exceeds the write limit")
+        if content_type is not None:
+            if not write or content_type.split(";")[0].strip().lower() not in REQUEST_CONTENT_TYPES:
+                raise ScopeError("Unsupported request content type")
+        if write:
+            # A write is sent once, to the authorized origin only: no redirect and no retry may
+            # replay it somewhere else or twice.
+            redirects = 0
+            retries = 0
         if extra_headers is not None:
             if not isinstance(extra_headers, dict) or not 1 <= len(extra_headers) <= 2:
                 raise ScopeError("Invalid injected headers")
@@ -259,17 +283,18 @@ class HTTPBroker:
         watchdog.start()
         failure = None
         try:
-            connection.request(
-                method,
-                path,
-                headers={
-                    "User-Agent": "Argo-Security/0.1",
-                    "Accept": "application/json,text/html",
-                    "Accept-Encoding": "identity",
-                    **({"Origin": PROBE_ORIGIN} if cors_probe else {}),
-                    **(applied or {}),
-                },
-            )
+            request_headers = {
+                "User-Agent": "Argo-Security/0.1",
+                "Accept": "application/json,text/html",
+                "Accept-Encoding": "identity",
+                **({"Origin": PROBE_ORIGIN} if cors_probe else {}),
+                **({"Content-Type": content_type} if content_type else {}),
+                **(applied or {}),
+            }
+            if payload is None:
+                connection.request(method, path, headers=request_headers)
+            else:
+                connection.request(method, path, body=payload, headers=request_headers)
             response = connection.getresponse()
             body = response.read(65537)
             headers = {
@@ -291,7 +316,7 @@ class HTTPBroker:
                 return self.request(url, method, redirects, cors_probe, retries - 1, extra_headers, header_origin)
             raise ScopeError("HTTP transport failed: " + failure)
         self._note_response(endpoint, status, headers, body)
-        if status in REDIRECT_STATUSES and "location" in headers:
+        if status in REDIRECT_STATUSES and "location" in headers and not write:
             if redirects <= 0:
                 raise ScopeError("Redirect budget exhausted")
             target = "GET" if status == 303 and method != "HEAD" else method
@@ -303,7 +328,7 @@ class HTTPBroker:
             return self.request(url, method, redirects, cors_probe, retries - 1, extra_headers, header_origin)
         if len(body) > 65536:
             raise ScopeError("HTTP response exceeds evidence limit")
-        return {
+        result = {
             "url": url,
             "method": method,
             "status": status,
@@ -312,3 +337,7 @@ class HTTPBroker:
             "body_sha256": hashlib.sha256(body).hexdigest(),
             "peer_ip": sorted(addresses)[0],
         }
+        if write:
+            result["request_body_sha256"] = hashlib.sha256(payload or b"").hexdigest()
+            result["followed_redirects"] = 0
+        return result

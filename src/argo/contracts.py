@@ -3,6 +3,10 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+READ_METHODS = ("GET", "HEAD", "OPTIONS")
+WRITE_METHODS = ("POST", "PUT", "PATCH")
+SUPPORTED_HTTP_METHODS = READ_METHODS + WRITE_METHODS
+
 
 class Contract(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)

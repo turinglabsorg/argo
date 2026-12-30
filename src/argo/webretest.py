@@ -164,7 +164,10 @@ def _fetch_exchange(session, fetch, probe, role, replay_claims=()):
     error, response = None, None
     session.check()
     try:
-        response, _ = fetch(session, probe["role"], probe["method"], probe["url"])
+        response, _ = fetch(
+            session, probe["role"], probe["method"], probe["url"],
+            probe.get("body"), probe.get("content_type"),
+        )
     except (OSError, ValueError) as exc:
         error = str(exc)[:300]
     return _observation(probe, response, error, role, replay_claims)

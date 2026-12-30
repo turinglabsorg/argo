@@ -19,10 +19,11 @@ import json
 import re
 from pathlib import Path
 
+from argo.contracts import SUPPORTED_HTTP_METHODS
 from argo.evidence import read_evidence, write_private
 
 ROLES = ("positive_control", "negative_control", "regression")
-SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+SAFE_METHODS = set(SUPPORTED_HTTP_METHODS)
 DENIED_STATUSES = (401, 403, 404)
 
 
@@ -40,7 +41,7 @@ def probe_spec_from_evidence(run_dir, test_evidence_id):
     for role in ROLES:
         probe = probes[role]
         if probe.get("method") not in SAFE_METHODS or not str(probe.get("url", "")).startswith(("http://", "https://")):
-            raise ValueError(f"probe {role} is not a safe read-only http(s) probe")
+            raise ValueError(f"probe {role} is not a supported http(s) probe")
     return probes
 
 
@@ -94,7 +95,12 @@ def json_fields(body):
 
 
 def request(probe):
-    req = urllib.request.Request(probe["url"], method=probe["method"])
+    body = probe.get("body")
+    req = urllib.request.Request(
+        probe["url"], data=body.encode("utf-8") if body is not None else None, method=probe["method"]
+    )
+    if body is not None:
+        req.add_header("Content-Type", probe.get("content_type", "application/json"))
     token = os.environ.get("ARGO_VERIFY_" + probe["role"].upper() + "_TOKEN")
     if probe["role"] != "anonymous" and token:
         req.add_header("Authorization", "Bearer " + token)
@@ -239,7 +245,7 @@ def build_verification(run_dir, findings, run_id):
         "",
         f"Run `{run_id}`. Each script re-runs the locked probes recorded by Argo for",
         "one finding and prints CONFIRMED, REFUTED or INCONCLUSIVE. Scripts only use",
-        "GET/HEAD/OPTIONS and never embed credentials; for authenticated roles set",
+        "the declared methods (POST, PUT and PATCH only when the engagement allowed them) and",
         "`ARGO_VERIFY_<ROLE>_TOKEN` (bearer) in the environment. Exit codes:",
         "0 = refuted, 1 = confirmed, 2 = inconclusive / not verifiable.",
         "",

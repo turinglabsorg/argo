@@ -22,6 +22,7 @@ import argo.finding_review as finding_review
 import argo.webretest as webretest
 from argo.agent_models import review_error, review_response
 from argo.context_budget import estimate_tokens
+from argo.contracts import SUPPORTED_HTTP_METHODS, WRITE_METHODS
 from argo.evidence import clean, read_evidence
 from argo.finding_review import (
     SCHEMA as REVIEW_SCHEMA,
@@ -37,7 +38,7 @@ from argo.finding_review import (
 )
 from argo.finding_validation import ROLES, TEXT, contract, state
 from argo.model_activity import review_text
-from argo.network import EVIDENCE_HEADERS
+from argo.network import EVIDENCE_HEADERS, MAX_REQUEST_BODY, REQUEST_CONTENT_TYPES
 from argo.review_payload import review_payload
 from argo.scope import ScopeError, check_authorization, check_path, origin
 from argo.webagent import clean_url
@@ -58,7 +59,9 @@ PROBE = {
     "type": "object",
     "properties": {
         "role": {"type": "string", "minLength": 1, "maxLength": 32},
-        "method": {"enum": ["GET", "HEAD", "OPTIONS"]},
+        "method": {"enum": list(SUPPORTED_HTTP_METHODS)},
+        "body": {"type": "string", "maxLength": MAX_REQUEST_BODY},
+        "content_type": {"enum": sorted(REQUEST_CONTENT_TYPES)},
         "url": {"type": "string", "minLength": 8, "maxLength": 2048},
         "expect": {"enum": ["allowed", "denied"]},
         "forbidden_fields": {
@@ -117,7 +120,9 @@ example the owner reading their own object), negative_control (denial works, for
 missing-object request refused) and regression (asserts EXPECTED secure behavior for the suspect access,
 such as the other role being denied or the response omitting forbidden fields). Each probe names role
 ("anonymous" or a role bound to a Hush credential for that origin), method, url, expect (allowed|denied)
-and optional forbidden_fields, required_headers, forbidden_headers or forbidden_header_values for allowed
+and, when the engagement declares POST, PUT or PATCH, an optional bounded body and content_type for that
+write probe; a write probe is sent once, never redirected and never retried. A probe may also name
+forbidden_fields, required_headers, forbidden_headers or forbidden_header_values for allowed
 probes (header assertions only see the broker's recorded security headers such as content-security-policy,
 strict-transport-security and cache-control, so header findings are confirmed or refuted by the response
 headers the probe observed). Probes leave through the engagement broker, consume its
@@ -145,6 +150,11 @@ def _canonical(value):
 
 def _probe_text(role, probe):
     parts = [f"{probe['method']} {probe['url']} as {probe['role']} expect {probe['expect']}"]
+    if probe.get("body") is not None:
+        digest = hashlib.sha256(probe["body"].encode("utf-8")).hexdigest()[:16]
+        parts.append(
+            "sends a %d-byte %s body (sha256 %s)" % (len(probe["body"].encode("utf-8")), probe["content_type"], digest)
+        )
     fields = probe.get("forbidden_fields") or []
     if fields:
         parts.append("without " + ",".join(fields))
@@ -166,8 +176,18 @@ def _validate_probe(engagement, role, probe):
         raise ValueError("Probe " + role + " must be an object")
     target = clean_url(probe.get("url"))
     method = probe.get("method")
-    if method not in {"GET", "HEAD", "OPTIONS"} or method not in engagement.scope.http_methods:
+    if method not in SUPPORTED_HTTP_METHODS or method not in engagement.scope.http_methods:
         raise ValueError("Probe " + role + " method is not permitted by the engagement")
+    body = probe.get("body")
+    content_type = probe.get("content_type")
+    if body is not None:
+        if method not in WRITE_METHODS:
+            raise ValueError("Probe " + role + " can carry a body only with POST, PUT or PATCH")
+        if not isinstance(body, str) or len(body.encode("utf-8")) > MAX_REQUEST_BODY:
+            raise ValueError("Probe " + role + " body exceeds the write limit")
+        content_type = content_type or "application/json"
+    if content_type is not None and (method not in WRITE_METHODS or content_type not in REQUEST_CONTENT_TYPES):
+        raise ValueError("Probe " + role + " content type is not permitted")
     parsed = urlsplit(target)
     endpoint = origin(f"{parsed.scheme}://{parsed.netloc}")
     if endpoint not in engagement.scope.web_origins:
@@ -212,6 +232,9 @@ def _validate_probe(engagement, role, probe):
         "role": probe["role"], "method": method, "url": target, "expect": expect,
         "forbidden_fields": sorted(set(fields)),
     }
+    if body is not None:
+        normalized["body"] = body
+        normalized["content_type"] = content_type
     if required_headers:
         normalized["required_headers"] = sorted(set(required_headers))
     if forbidden_headers:
@@ -294,7 +317,10 @@ def run_web_probes(session, item, arguments):
         check()
         error, response, evidence_id = None, None, None
         try:
-            response, _ = fetch(session, probe["role"], probe["method"], probe["url"])
+            response, _ = fetch(
+                session, probe["role"], probe["method"], probe["url"],
+                probe.get("body"), probe.get("content_type"),
+            )
         except (ScopeError, OSError, ValueError) as exc:
             error = str(exc)[:300]
         status = response["status"] if response else None

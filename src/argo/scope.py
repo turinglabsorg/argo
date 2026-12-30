@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from argo.contracts import Authorization, Engagement
+from argo.contracts import SUPPORTED_HTTP_METHODS, Authorization, Engagement
 
 
 class ScopeError(ValueError):
@@ -60,8 +60,10 @@ def normalize(engagement: Engagement) -> Engagement:
             raise ScopeError("Excluded routes must be canonical absolute paths")
     if result.scope.http_methods != list(dict.fromkeys(result.scope.http_methods)):
         raise ScopeError("Duplicate HTTP methods")
-    if any(m not in {"GET", "HEAD", "OPTIONS"} for m in result.scope.http_methods):
-        raise ScopeError("This release supports read-only HTTP methods only")
+    if any(m not in SUPPORTED_HTTP_METHODS for m in result.scope.http_methods):
+        raise ScopeError(
+            "Only read methods and non-destructive writes are supported: " + ", ".join(SUPPORTED_HTTP_METHODS)
+        )
     if result.actions.local_audit and not result.scope.repositories:
         raise ScopeError("Local audit requires an explicit repository")
     if (result.actions.web_observe or result.actions.web_validate) and not result.scope.web_origins:
