@@ -10,7 +10,7 @@ from email.utils import parsedate_to_datetime
 from urllib.parse import urljoin, urlsplit
 
 from argo.contracts import SUPPORTED_HTTP_METHODS, WRITE_METHODS, Engagement
-from argo.scope import ScopeError, check_authorization, check_path, origin
+from argo.scope import ScopeError, check_authorization, check_path, check_write_path, origin
 
 MANAGEMENT_PORTS = {22, 2375, 2376, 11434}
 CARRIER_GRADE_NAT = ipaddress.ip_network("100.64.0.0/10")
@@ -223,6 +223,8 @@ class HTTPBroker:
         if parsed.username is not None or parsed.password is not None or parsed.fragment:
             raise ScopeError("Request credentials, fragments, or method are not permitted")
         check_path(parsed.path or "/", self.engagement.scope.excluded_path_prefixes)
+        if write:
+            check_write_path(parsed.path or "/", self.engagement.scope.write_path_prefixes)
         host, port = parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80)
         if port in MANAGEMENT_PORTS:
             raise ScopeError("Host management service is never a web target")

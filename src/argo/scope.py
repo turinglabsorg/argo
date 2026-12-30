@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from argo.contracts import SUPPORTED_HTTP_METHODS, Authorization, Engagement
+from argo.contracts import SUPPORTED_HTTP_METHODS, WRITE_METHODS, Authorization, Engagement
 
 
 class ScopeError(ValueError):
@@ -58,6 +58,23 @@ def normalize(engagement: Engagement) -> Engagement:
     for prefix in result.scope.excluded_path_prefixes:
         if not prefix.startswith("/") or "%" in prefix or "\\" in prefix or ".." in prefix.split("/"):
             raise ScopeError("Excluded routes must be canonical absolute paths")
+    if result.scope.write_path_prefixes is not None:
+        prefixes = []
+        for prefix in result.scope.write_path_prefixes:
+            canonical = prefix.rstrip("/") or "/"
+            if (
+                not canonical.startswith("/")
+                or "%" in canonical
+                or "\\" in canonical
+                or re.search(r"[\x00-\x20\x7f]", canonical)
+                or canonical.startswith("//")
+                or ".." in canonical.split("/")
+                or "." in canonical.split("/")
+            ):
+                raise ScopeError("Write path prefixes must be canonical absolute paths")
+            if canonical not in prefixes:
+                prefixes.append(canonical)
+        result.scope.write_path_prefixes = prefixes
     if result.scope.http_methods != list(dict.fromkeys(result.scope.http_methods)):
         raise ScopeError("Duplicate HTTP methods")
     if any(m not in SUPPORTED_HTTP_METHODS for m in result.scope.http_methods):
@@ -102,6 +119,8 @@ def normalize(engagement: Engagement) -> Engagement:
             if item.method not in result.scope.http_methods:
                 raise ScopeError("Matrix method is not permitted by the engagement")
             check_path(item.path, result.scope.excluded_path_prefixes)
+            if item.method in WRITE_METHODS:
+                check_write_path(item.path, result.scope.write_path_prefixes)
             if item.role != "anonymous" and (item.role not in roles or (item.origin, item.role) not in bindings):
                 raise ScopeError("Matrix role has no credential bound to its origin")
             if item.expect == "denied" and item.forbidden_fields:
@@ -189,3 +208,30 @@ def check_path(path: str, exclusions: list[str]) -> str:
     if any(decoded.startswith(prefix) for prefix in exclusions):
         raise ScopeError("Route excluded by engagement")
     return decoded
+
+
+def check_write_path(path: str, prefixes: list[str] | None) -> str:
+    """Bound a write to the engagement's declared prefixes.
+
+    ``None`` keeps the released behaviour, where the method alone authorizes the path: that is a
+    coverage gap the run records, not a silent allowance.
+    """
+    decoded = check_path(path, [])
+    if prefixes is None:
+        return decoded
+    for prefix in prefixes:
+        root = prefix.rstrip("/")
+        if not root or decoded == root or decoded.startswith(root + "/"):
+            return decoded
+    raise ScopeError("Write path is outside the engagement's declared write prefixes")
+
+
+def write_allowlist_gap(engagement: Engagement) -> str | None:
+    if not any(method in WRITE_METHODS for method in engagement.scope.http_methods):
+        return None
+    if engagement.scope.write_path_prefixes is not None:
+        return None
+    return (
+        "The engagement permits non-destructive writes without scope.write_path_prefixes: any path on an "
+        "authorized origin can be written. Their absence is a coverage gap, not clean scope."
+    )

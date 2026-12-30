@@ -16,6 +16,7 @@
     "network_ranges": [],
     "network_ports": [],
     "excluded_path_prefixes": ["/logout", "/admin/delete", "/payments"],
+    "write_path_prefixes": null,
     "http_methods": ["GET", "HEAD", "OPTIONS"]
   },
   "actions": {

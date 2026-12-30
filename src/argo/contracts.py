@@ -27,6 +27,7 @@ class Scope(Contract):
     network_ranges: list[str] = []
     network_ports: list[int] = []
     excluded_path_prefixes: list[str] = ["/logout", "/payments"]
+    write_path_prefixes: list[str] | None = None
     http_methods: list[str] = ["GET", "HEAD", "OPTIONS"]
     active_non_destructive: bool = False
 

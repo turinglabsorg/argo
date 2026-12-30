@@ -40,7 +40,7 @@ from argo.finding_validation import ROLES, TEXT, contract, state
 from argo.model_activity import review_text
 from argo.network import EVIDENCE_HEADERS, MAX_REQUEST_BODY, REQUEST_CONTENT_TYPES
 from argo.review_payload import review_payload
-from argo.scope import ScopeError, check_authorization, check_path, origin
+from argo.scope import ScopeError, check_authorization, check_path, check_write_path, origin
 from argo.webagent import clean_url
 from argo.webprobe import fetch, is_web_finding, json_fields, status_class
 
@@ -193,6 +193,8 @@ def _validate_probe(engagement, role, probe):
     if endpoint not in engagement.scope.web_origins:
         raise ValueError("Probe " + role + " origin is outside the authorized scope")
     check_path(parsed.path or "/", engagement.scope.excluded_path_prefixes)
+    if method in WRITE_METHODS:
+        check_write_path(parsed.path or "/", engagement.scope.write_path_prefixes)
     if probe.get("role") == "anonymous":
         credential = None
     else:

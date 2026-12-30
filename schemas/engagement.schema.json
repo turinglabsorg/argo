@@ -42,6 +42,7 @@
         "network_ranges": {"type": "array", "uniqueItems": true, "maxItems": 50, "items": {"type": "string", "minLength": 3}},
         "network_ports": {"type": "array", "uniqueItems": true, "maxItems": 100, "items": {"type": "integer", "minimum": 1, "maximum": 65535}},
         "excluded_path_prefixes": {"type": "array", "uniqueItems": true, "items": {"type": "string", "pattern": "^/"}},
+        "write_path_prefixes": {"type": ["array", "null"], "uniqueItems": true, "maxItems": 20, "items": {"type": "string", "pattern": "^/", "maxLength": 1024}},
         "http_methods": {"type": "array", "uniqueItems": true, "items": {"enum": ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH"]}}, "active_non_destructive": {"type": "boolean", "default": false}
       }
     },
