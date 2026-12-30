@@ -264,6 +264,7 @@ def web_tool_schemas(engagement):
     if any(method in WRITE_METHODS for method in methods):
         request_properties["body"] = {"type": "string", "maxLength": MAX_REQUEST_BODY}
         request_properties["content_type"] = {"enum": sorted(REQUEST_CONTENT_TYPES)}
+        request_properties["idempotency_key"] = {"type": "string", "minLength": 8, "maxLength": 128}
     schemas = {
         "web.request": {
             "type": "object",
@@ -1101,8 +1102,11 @@ def run_agent(
                             methods = [m for m in engagement.scope.http_methods if m in SUPPORTED_HTTP_METHODS]
                             method = arguments.get("method") or ("GET" if "GET" in methods else methods[0])
                             result = web_session.request(
-                                arguments["url"], method,
-                                body=arguments.get("body"), content_type=arguments.get("content_type"),
+                                arguments["url"],
+                                method,
+                                body=arguments.get("body"),
+                                content_type=arguments.get("content_type"),
+                                idempotency_key=arguments.get("idempotency_key"),
                             )
                         else:
                             result = web_session.crawl(

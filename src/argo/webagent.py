@@ -55,7 +55,7 @@ class WebSession:
     def requests_used(self):
         return self.broker.requests
 
-    def request(self, url, method="GET", body=None, content_type=None):
+    def request(self, url, method="GET", body=None, content_type=None, idempotency_key=None):
         self.check()
         check_authorization(self.engagement)
         if self.origin_limit is not None:
@@ -64,7 +64,7 @@ class WebSession:
                 raise ScopeError("Origin is outside this block's authorized origin " + self.origin_limit)
         self.broker.deadline = time.monotonic() + self.engagement.limits.max_tool_seconds
         response = self.broker.request(
-            clean_url(url), method=method, body=body, content_type=content_type
+            clean_url(url), method=method, body=body, content_type=content_type, idempotency_key=idempotency_key
         )
         body = response["body"]
         text = body[:SNIPPET_BYTES].decode("utf-8", errors="replace")

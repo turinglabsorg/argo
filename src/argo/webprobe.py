@@ -85,7 +85,9 @@ def _pace(broker, endpoint, check):
         pause -= 0.05
 
 
-def _credential_request(session, credential, method, url, endpoint, body=None, content_type=None):
+def _credential_request(
+    session, credential, method, url, endpoint, body=None, content_type=None, idempotency_key=None
+):
     broker = session.broker
     check = session.check
     remaining = broker.deadline - time.monotonic()
@@ -101,6 +103,8 @@ def _credential_request(session, credential, method, url, endpoint, body=None, c
         "url": url,
         "method": method,
         "remaining_budget": budget,
+        "body": body,
+        "idempotency_key": idempotency_key,
     }
     if body is not None:
         payload["body"] = body
@@ -137,10 +141,12 @@ def _credential_request(session, credential, method, url, endpoint, body=None, c
     return result
 
 
-def _anonymous_request(broker, method, url, body=None, content_type=None):
+def _anonymous_request(broker, method, url, body=None, content_type=None, idempotency_key=None):
     if broker.requests >= broker.engagement.limits.max_total_target_requests:
         raise ScopeError("Aggregate target request budget exhausted")
-    response = broker.request(clean_url(url), method, body=body, content_type=content_type)
+    response = broker.request(
+        clean_url(url), method, body=body, content_type=content_type, idempotency_key=idempotency_key
+    )
     body = response["body"]
     return {
         "url": response["url"],
@@ -155,17 +161,19 @@ def _anonymous_request(broker, method, url, body=None, content_type=None):
     }
 
 
-def fetch(session, role, method, url, body=None, content_type=None):
+def fetch(session, role, method, url, body=None, content_type=None, idempotency_key=None):
     """Execute one bounded request for a role, counting its budget through the session."""
     broker = session.broker
     target = clean_url(url)
     parsed_parts = target.split("://", 1)
     endpoint = origin(parsed_parts[0] + "://" + parsed_parts[1].split("/", 1)[0])
     if role == "anonymous":
-        return _anonymous_request(broker, method, target, body, content_type), 1
+        return _anonymous_request(broker, method, target, body, content_type, idempotency_key), 1
     credential = credential_for(session.engagement, role, endpoint)
     if credential is None:
         raise ScopeError("Role has no credential bound to this origin")
     before = broker.requests
-    response = _credential_request(session, credential, method, target, endpoint, body, content_type)
+    response = _credential_request(
+        session, credential, method, target, endpoint, body, content_type, idempotency_key
+    )
     return response, max(1, broker.requests - before)
