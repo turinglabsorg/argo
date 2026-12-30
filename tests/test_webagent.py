@@ -213,7 +213,7 @@ def test_dns_rebinding_is_refused_after_a_pinned_request(monkeypatch):
             calls.append(address)
             self.sock = None
 
-        def request(self, method, path, headers):
+        def request(self, method, path, body=None, headers=None):
             self.method = method
 
         def getresponse(self):

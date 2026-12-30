@@ -82,6 +82,10 @@ def normalize(engagement: Engagement) -> Engagement:
             credential.origin = origin(credential.origin)
             if credential.origin not in result.scope.web_origins:
                 raise ScopeError("Credential origin must be in the authorized web scope")
+            if credential.auth == "magic_link" and (
+                "POST" not in result.scope.http_methods or not result.scope.active_non_destructive
+            ):
+                raise ScopeError("Magic-link credentials require POST in an active_non_destructive engagement")
             if (credential.origin, credential.role) in bindings:
                 raise ScopeError("A role can carry only one credential per origin")
             names.add(credential.name)

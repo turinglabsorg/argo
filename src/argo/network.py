@@ -169,6 +169,7 @@ class HTTPBroker:
         self, url: str, method: str = "GET", redirects: int = 3, cors_probe=False, retries: int = 1,
         extra_headers: dict | None = None, header_origin: str | None = None,
         body: str | bytes | None = None, content_type: str | None = None,
+        include_set_cookie: bool = False,
     ) -> dict:
         self.check()
         check_authorization(self.engagement)
@@ -198,7 +199,7 @@ class HTTPBroker:
                 raise ScopeError("Invalid injected headers")
             for name, value in extra_headers.items():
                 if (
-                    name not in {"Authorization", "X-Api-Key"}
+                    name not in {"Authorization", "X-Api-Key", "X-Portal-Preview"}
                     or not isinstance(value, str)
                     or not 1 <= len(value) <= 4096
                     or any(character in value for character in "\r\n\x00")
@@ -300,7 +301,8 @@ class HTTPBroker:
             headers = {
                 k.lower(): v
                 for k, v in response.getheaders()
-                if k.lower() not in {"set-cookie", "authorization", "proxy-authorization"}
+                if k.lower() not in {"authorization", "proxy-authorization"}
+                and (include_set_cookie or k.lower() != "set-cookie")
             }
             status = response.status
         except (OSError, http.client.HTTPException) as exc:
@@ -332,7 +334,7 @@ class HTTPBroker:
             "url": url,
             "method": method,
             "status": status,
-            "headers": {k: v for k, v in headers.items() if k in EVIDENCE_HEADERS},
+            "headers": {k: v for k, v in headers.items() if k in EVIDENCE_HEADERS or (include_set_cookie and k == "set-cookie")},
             "body": body,
             "body_sha256": hashlib.sha256(body).hexdigest(),
             "peer_ip": sorted(addresses)[0],
