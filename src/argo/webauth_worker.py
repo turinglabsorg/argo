@@ -56,10 +56,6 @@ def _preview_session(engagement, credential):
     return session
 
 
-def _exchange_idempotency(secret):
-    return "magic-" + hashlib.sha256(secret.encode()).hexdigest()[:32]
-
-
 def _session_cache_path(credential):
     base = Path(os.environ.get("ARGO_WEB_AUTH_CACHE_DIR") or (Path.home() / ".cache" / "argo" / "webauth"))
     key = hashlib.sha256(f"{credential.hush_ref}|{credential.origin}".encode()).hexdigest()[:32]
