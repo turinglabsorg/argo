@@ -6,9 +6,9 @@ from urllib.parse import urlsplit
 import pytest
 
 from argo.agent import web_tool_schemas
-from argo.contracts import Actions, Engagement, Limits, Scope
+from argo.contracts import Actions, Engagement, Limits, MatrixCheck, Scope
 from argo.network import MAX_REQUEST_BODY, HTTPBroker
-from argo.scope import ScopeError, authorize, normalize
+from argo.scope import ScopeError, authorize, normalize, write_allowlist_gap
 from argo.webrepro import _validate_probe
 
 
@@ -62,11 +62,11 @@ def writes():
         thread.join()
 
 
-def engage(endpoint, methods=("GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH")):
+def engage(endpoint, methods=("GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH"), prefixes=None):
     config = Engagement(
         id="write-methods",
         purpose="Owned local fixture",
-        scope=Scope(web_origins=[endpoint], http_methods=list(methods)),
+        scope=Scope(web_origins=[endpoint], http_methods=list(methods), write_path_prefixes=prefixes),
         actions=Actions(local_audit=False, web_observe=True),
         limits=Limits(max_requests_per_second_per_target=10, max_total_target_requests=50),
     )
@@ -166,3 +166,69 @@ def test_probe_validation_accepts_a_bounded_write_body():
             _validate_probe(engagement, "regression", {**probe, "method": "GET"})
         with pytest.raises(ValueError, match="content type is not permitted"):
             _validate_probe(engagement, "regression", {**probe, "content_type": "text/html"})
+
+
+def test_scope_refuses_ambiguous_write_prefixes_and_canonicalizes_the_rest():
+    endpoint = "http://127.0.0.1:9"
+    config = Engagement(
+        id="prefixes", purpose="Write path allowlist", scope=Scope(web_origins=[endpoint], http_methods=["GET", "POST"]),
+        actions=Actions(local_audit=False, web_observe=True),
+    )
+    normalized = normalize(config.model_copy(update={"scope": config.scope.model_copy(update={"write_path_prefixes": ["/api/auth/", "/api/auth"]})}))
+    assert normalized.scope.write_path_prefixes == ["/api/auth"]
+    for broken in (["api/auth"], ["/api/../admin"], ["/api/./auth"], ["/api/%2e%2e/x"], ["//api"], ["/api auth"], ["/api\\auth"]):
+        candidate = config.model_copy(update={"scope": config.scope.model_copy(update={"write_path_prefixes": broken})})
+        with pytest.raises(ScopeError, match="canonical absolute paths"):
+            normalize(candidate)
+
+
+def test_broker_bounds_a_write_to_the_declared_prefixes():
+    with writes() as (endpoint, seen):
+        broker = HTTPBroker(engage(endpoint, prefixes=["/echo"]))
+        allowed = broker.request(endpoint + "/echo", method="POST", body="{}")
+        assert allowed["status"] == 200 and seen["methods"] == ["POST"]
+        for path in ("/other", "/echoes", "/redirect"):
+            with pytest.raises(ScopeError, match="outside the engagement's declared write prefixes"):
+                broker.request(endpoint + path, method="POST", body="{}")
+        assert broker.requests == 1 and seen["methods"] == ["POST"]
+        assert broker.request(endpoint + "/other")["status"] == 404
+
+
+def test_absent_write_prefixes_keep_method_only_writes_and_are_reported_as_a_gap():
+    with writes() as (endpoint, seen):
+        engagement = engage(endpoint)
+        assert engagement.scope.write_path_prefixes is None
+        assert write_allowlist_gap(engagement).startswith("The engagement permits non-destructive writes")
+        broker = HTTPBroker(engagement)
+        assert broker.request(endpoint + "/anything", method="PUT", body="{}")["status"] == 404
+        assert seen["methods"] == ["PUT"]
+        bounded = engage(endpoint, prefixes=["/echo"])
+        assert write_allowlist_gap(bounded) is None
+        read_only = engage(endpoint, methods=("GET", "HEAD"))
+        assert write_allowlist_gap(read_only) is None
+
+
+def test_probe_validation_refuses_a_write_outside_the_declared_prefixes():
+    with writes() as (endpoint, _):
+        engagement = engage(endpoint, prefixes=["/echo"])
+        probe = {"role": "anonymous", "method": "POST", "url": endpoint + "/echo", "expect": "allowed", "body": "{}"}
+        assert _validate_probe(engagement, "regression", probe)["method"] == "POST"
+        with pytest.raises(ScopeError, match="outside the engagement's declared write prefixes"):
+            _validate_probe(engagement, "regression", {**probe, "url": endpoint + "/other"})
+        get_probe = {"role": "anonymous", "method": "GET", "url": endpoint + "/other", "expect": "allowed"}
+        assert _validate_probe(engagement, "control", get_probe)["url"].endswith("/other")
+
+
+def test_matrix_rows_outside_the_write_prefixes_are_refused_when_the_engagement_loads():
+    endpoint = "http://127.0.0.1:9"
+    row = dict(id="create", origin=endpoint, role="anonymous", method="POST", path="/api/pass-requests", expect="allowed")
+    config = Engagement(
+        id="matrix-prefixes", purpose="Write path allowlist",
+        scope=Scope(web_origins=[endpoint], http_methods=["GET", "POST"], write_path_prefixes=["/api/auth"]),
+        actions=Actions(local_audit=False, web_validate=True),
+        authorization_matrix=[MatrixCheck(**row)],
+    )
+    with pytest.raises(ScopeError, match="outside the engagement's declared write prefixes"):
+        normalize(config)
+    allowed = config.model_copy(update={"authorization_matrix": [MatrixCheck(**{**row, "path": "/api/auth/token"})]})
+    assert normalize(allowed).authorization_matrix[0].path == "/api/auth/token"
